@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "alfred-infra"
 version = "0.1.0"
 edition.workspace = true
@@ -8,3 +8,33 @@ rust-version.workspace = true
 alfred-proto = { path = "../alfred-proto" }
 alfred-core = { path = "../alfred-core" }
 alfred-config = { path = "../alfred-config" }
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+quinn = { workspace = true }
+h3 = { workspace = true }
+h3-quinn = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+tower = { workspace = true }
+governor = { workspace = true }
+tower_governor = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { version = "0.7", features = ["rt"] }
+tokio-stream = { version = "0.1" }
+rusqlite = { workspace = true }
+dashmap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+bincode = { workspace = true, features = ["serde"] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+parking_lot = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+bytes = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+alfred-core = { path = "../alfred-core" }
+alfred-proto = { path = "../alfred-proto" }

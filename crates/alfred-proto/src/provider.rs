@@ -51,6 +51,12 @@ pub enum ToolChoice {
     Specific { name: String },
 }
 
+impl Default for ToolChoice {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
 /// 凭证（per-call，多租户隔离）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Credential {

@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "alfred-sdk"
 version = "0.1.0"
 edition.workspace = true
@@ -15,3 +15,21 @@ alfred-sandbox = { path = "../alfred-sandbox" }
 alfred-memory = { path = "../alfred-memory" }
 alfred-perception = { path = "../alfred-perception" }
 alfred-verification = { path = "../alfred-verification" }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+parking_lot = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+tokio-util = { version = "0.7", features = ["rt"] }
+thiserror = { workspace = true }
+
+[features]
+default = ["full"]
+full = []
+minimal = []
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

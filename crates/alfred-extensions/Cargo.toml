@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "alfred-extensions"
 version = "0.1.0"
 edition.workspace = true
@@ -8,3 +8,15 @@ rust-version.workspace = true
 alfred-proto = { path = "../alfred-proto" }
 alfred-core = { path = "../alfred-core" }
 alfred-tools = { path = "../alfred-tools" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+notify = { workspace = true }
+async-trait = { workspace = true }
+parking_lot = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

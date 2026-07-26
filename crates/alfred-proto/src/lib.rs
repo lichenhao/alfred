@@ -44,8 +44,9 @@ pub use model::{
     ThinkingLevel, ThinkingLevelMap, ThinkingParams, ThinkingSpec,
 };
 pub use error::{
-    Backoff, ErrorClass, ErrorKind, OverflowStrategy, ProviderError, StreamingFallback,
-    TokensStrategy,
+    Backoff, ConfigError, ErrorClass, ErrorKind, MemoryError, NetworkError, OverflowStrategy,
+    PerceptionError, PermissionError, ProviderError, SandboxError, SessionError,
+    StreamingFallback, TokensStrategy, ToolError, VerificationError,
 };
 pub use task::{
     CommittedPlan, DagId, PlanStep, ProposedPlan, TaskId, TaskNode, TaskStatus,

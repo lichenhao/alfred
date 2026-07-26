@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "alfred-server"
 version = "0.1.0"
 edition.workspace = true
@@ -12,3 +12,20 @@ alfred-infra = { path = "../alfred-infra" }
 alfred-tools = { path = "../alfred-tools" }
 alfred-extensions = { path = "../alfred-extensions" }
 alfred-swarm = { path = "../alfred-swarm" }
+axum = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+dashmap = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+tokio-util = { version = "0.7", features = ["rt"] }
+tokio-stream = { version = "0.1" }
+
+[dev-dependencies]
+tower = { workspace = true }

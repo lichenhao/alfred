@@ -1,1 +1,887 @@
-﻿
+//! alfred-memory — 三通道记忆引擎（in-memory MVP）
+//!
+//! Wave 2 B3 交付：内存 HashMap 实现，不依赖 rusqlite（Wave 3 才加持久化）。
+//!
+//! 三通道：
+//! - 通道 A：项目记忆（load_project_memory 从 CLAUDE.md 加载）
+//! - 通道 B：自管记忆（recall_auto / store_auto，HashMap）
+//! - 通道 C：图记忆（kg_query / kg_upsert / kg_scoped_recall，HashMap）
+//!
+//! 另含任务 DAG（task_frontier / task_update / task_commit_dag）与文档导出
+//!（export_docs / export_dag，GraphViz DOT）。
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use async_trait::async_trait;
+use parking_lot::RwLock;
+use tracing::debug;
+
+use alfred_core::{DocSection, MemoryEngine, ProjectMemory};
+use alfred_proto::{
+    CommittedPlan, DagId, ExportScope, KgQuery, KgResult, MemoryEntry, MemoryEntity, MemoryError,
+    MemoryId, MemoryRelation, ProposedPlan, RecallScope, ScoredEntity, TaskId, TaskNode, TaskStatus,
+};
+
+// ═══════════════════════════════════════════════════════════════
+// 内部数据结构
+// ═══════════════════════════════════════════════════════════════
+
+/// 一个已提交的 DAG（任务图）
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct StoredDag {
+    dag_id: DagId,
+    root_task_id: TaskId,
+    nodes: Vec<TaskNode>,
+    /// step_index -> PlanStep.text，用于 export
+    step_texts: Vec<String>,
+}
+
+/// KG 内部实体记录（含被引用计数 / 时间戳用于 score 衰减）
+#[derive(Debug, Clone)]
+struct StoredEntity {
+    entity: MemoryEntity,
+    created_at: chrono::DateTime<chrono::Utc>,
+    hit_count: u32,
+}
+
+// ═══════════════════════════════════════════════════════════════
+// InMemoryMemoryEngine
+// ═══════════════════════════════════════════════════════════════
+
+/// 内存版记忆引擎（Wave 2 MVP，无持久化）。
+///
+/// 线程安全：内部所有字段使用 `parking_lot::RwLock` 保护。
+pub struct InMemoryMemoryEngine {
+    // 通道 B：自管记忆（id -> entry）
+    auto_mem: RwLock<HashMap<MemoryId, MemoryEntry>>,
+    // 通道 C：图记忆
+    entities: RwLock<HashMap<String, StoredEntity>>,
+    relations: RwLock<Vec<MemoryRelation>>,
+    // 任务 DAG（dag_id -> dag）
+    dags: RwLock<HashMap<DagId, StoredDag>>,
+    // task_id -> (dag_id, step_index) 反查索引
+    task_index: RwLock<HashMap<TaskId, (DagId, usize)>>,
+}
+
+impl Default for InMemoryMemoryEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InMemoryMemoryEngine {
+    pub fn new() -> Self {
+        Self {
+            auto_mem: RwLock::new(HashMap::new()),
+            entities: RwLock::new(HashMap::new()),
+            relations: RwLock::new(Vec::new()),
+            dags: RwLock::new(HashMap::new()),
+            task_index: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// 简单关键词分词（小写、按非字母数字切分）
+    fn tokenize(query: &str) -> Vec<String> {
+        query
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    /// 计算自管记忆条目的匹配分数（0.0..=1.0）
+    fn score_entry(query_tokens: &[String], entry: &MemoryEntry) -> f32 {
+        if query_tokens.is_empty() {
+            return 1.0;
+        }
+        let content_lower = entry.content.to_lowercase();
+        let mut hits = 0usize;
+        for tok in query_tokens {
+            if content_lower.contains(tok) {
+                hits += 1;
+            }
+        }
+        hits as f32 / query_tokens.len() as f32
+    }
+
+    /// 计算 KG 实体匹配分数 + 衰减
+    fn score_entity(
+        query_tokens: &[String],
+        stored: &StoredEntity,
+        scope: &RecallScope,
+    ) -> f32 {
+        if query_tokens.is_empty() {
+            return 1.0;
+        }
+        let content_lower = stored.entity.content.to_lowercase();
+        let mut hits = 0usize;
+        for tok in query_tokens {
+            if content_lower.contains(tok) {
+                hits += 1;
+            }
+        }
+        let raw = hits as f32 / query_tokens.len() as f32;
+        if raw == 0.0 {
+            return 0.0;
+        }
+        // 时间衰减：每命中一次 +hit_count 提升，时间越久越衰减
+        let age_secs = chrono::Utc::now()
+            .signed_duration_since(stored.created_at)
+            .num_seconds()
+            .max(0) as f32;
+        let decay = scope.decay_factor.powf(age_secs / 3600.0); // 每小时衰减一次
+        let boost = 1.0 + 0.05 * stored.hit_count as f32;
+        (raw * decay * boost).clamp(0.0, 1.0)
+    }
+
+    /// 收集与某实体相关的所有关系
+    fn relations_for(entity_id: &str, relations: &[MemoryRelation]) -> Vec<MemoryRelation> {
+        relations
+            .iter()
+            .filter(|r| r.from == entity_id || r.to == entity_id)
+            .cloned()
+            .collect()
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// MemoryEngine impl
+// ═══════════════════════════════════════════════════════════════
+
+#[async_trait]
+impl MemoryEngine for InMemoryMemoryEngine {
+    // ── 通道 A：项目记忆 ───────────────────────────────────────
+
+    async fn load_project_memory(&self, cwd: &Path) -> Result<ProjectMemory, MemoryError> {
+        // 优先 CLAUDE.md，回退 .alfred/memory/PROJECT.md
+        let candidates = [
+            cwd.join("CLAUDE.md"),
+            cwd.join(".alfred").join("memory").join("PROJECT.md"),
+        ];
+        for path in &candidates {
+            if path.is_file() {
+                let body = std::fs::read_to_string(path).map_err(|e| {
+                    MemoryError::StoreFailure(format!("read {}: {e}", path.display()))
+                })?;
+                let sections = parse_markdown_sections(&body, &path.to_string_lossy());
+                debug!(
+                    "load_project_memory: loaded {} sections from {}",
+                    sections.len(),
+                    path.display()
+                );
+                return Ok(ProjectMemory {
+                    sections,
+                    source_path: path.clone(),
+                });
+            }
+        }
+        // 无文件：返回空，不视为错误
+        Ok(ProjectMemory {
+            sections: vec![],
+            source_path: std::path::PathBuf::new(),
+        })
+    }
+
+    // ── 通道 B：自管记忆 ───────────────────────────────────────
+
+    async fn recall_auto(
+        &self,
+        query: &str,
+        scope: &RecallScope,
+    ) -> Result<Vec<MemoryEntry>, MemoryError> {
+        let tokens = Self::tokenize(query);
+        let mem = self.auto_mem.read();
+        let mut scored: Vec<(f32, MemoryEntry)> = mem
+            .values()
+            .map(|e| (Self::score_entry(&tokens, e), e.clone()))
+            .filter(|(s, _)| *s >= scope.min_score)
+            .collect();
+        // 降序按分数
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(scope.max_results);
+        Ok(scored.into_iter().map(|(_, e)| e).collect())
+    }
+
+    async fn store_auto(&self, entry: MemoryEntry) -> Result<MemoryId, MemoryError> {
+        let id = entry.id.clone();
+        let mut mem = self.auto_mem.write();
+        mem.insert(id.clone(), entry);
+        Ok(id)
+    }
+
+    // ── 通道 C：图记忆 ─────────────────────────────────────────
+
+    async fn kg_query(&self, q: &KgQuery) -> Result<KgResult, MemoryError> {
+        let tokens = Self::tokenize(&q.query);
+        let entities = self.entities.read();
+        let relations = self.relations.read();
+        let mut scored: Vec<ScoredEntity> = entities
+            .values()
+            .filter(|s| {
+                q.entity_kinds
+                    .as_ref()
+                    .map(|kinds| kinds.contains(&s.entity.kind))
+                    .unwrap_or(true)
+            })
+            .map(|s| {
+                let score = Self::score_entity(&tokens, s, &q.scope);
+                let matched = Self::relations_for(&s.entity.id, &relations);
+                ScoredEntity {
+                    entity: s.entity.clone(),
+                    score,
+                    matched_relations: matched,
+                }
+            })
+            .filter(|se| se.score >= q.scope.min_score)
+            .collect();
+        scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        let total = scored.len();
+        scored.truncate(q.scope.max_results);
+        Ok(KgResult {
+            entities: scored,
+            total,
+        })
+    }
+
+    async fn kg_upsert(
+        &self,
+        entity: MemoryEntity,
+        relations: Vec<MemoryRelation>,
+    ) -> Result<(), MemoryError> {
+        let mut ents = self.entities.write();
+        let existing = ents.contains_key(&entity.id);
+        ents.insert(
+            entity.id.clone(),
+            StoredEntity {
+                entity,
+                created_at: chrono::Utc::now(),
+                hit_count: if existing { 1 } else { 0 },
+            },
+        );
+        drop(ents);
+        if !relations.is_empty() {
+            let mut rels = self.relations.write();
+            // 去重 upsert：同 from/to/kind 视为已存在
+            for r in relations {
+                let dup = rels.iter().any(|existing| {
+                    existing.from == r.from && existing.to == r.to && existing.kind == r.kind
+                });
+                if !dup {
+                    rels.push(r);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn kg_scoped_recall(
+        &self,
+        query: &str,
+        scope: &RecallScope,
+    ) -> Result<Vec<ScoredEntity>, MemoryError> {
+        let tokens = Self::tokenize(query);
+        let entities = self.entities.read();
+        let relations = self.relations.read();
+        let mut scored: Vec<ScoredEntity> = entities
+            .values()
+            .map(|s| {
+                let score = Self::score_entity(&tokens, s, scope);
+                let matched = Self::relations_for(&s.entity.id, &relations);
+                ScoredEntity {
+                    entity: s.entity.clone(),
+                    score,
+                    matched_relations: matched,
+                }
+            })
+            .filter(|se| se.score >= scope.min_score)
+            .collect();
+        scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(scope.max_results);
+        // 命中后增量 hit_count（写锁）
+        if !scored.is_empty() {
+            drop(entities);
+            drop(relations);
+            let mut ents = self.entities.write();
+            for se in &scored {
+                if let Some(stored) = ents.get_mut(&se.entity.id) {
+                    stored.hit_count = stored.hit_count.saturating_add(1);
+                }
+            }
+        }
+        Ok(scored)
+    }
+
+    // ── 任务 DAG ───────────────────────────────────────────────
+
+    async fn task_frontier(&self, dag_id: &DagId) -> Result<Vec<TaskNode>, MemoryError> {
+        let dags = self.dags.read();
+        let dag = dags
+            .get(dag_id)
+            .ok_or_else(|| MemoryError::NotFound(format!("dag {}", dag_id.as_str())))?;
+        // frontier = status==Ready 且所有 deps 均 Done
+        let ready: Vec<TaskNode> = dag
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.status, TaskStatus::Ready | TaskStatus::Pending))
+            .filter(|n| {
+                n.deps
+                    .iter()
+                    .all(|&dep_idx| matches!(dag.nodes.get(dep_idx).map(|x| x.status), Some(TaskStatus::Done)))
+            })
+            .cloned()
+            .collect();
+        Ok(ready)
+    }
+
+    async fn task_update(
+        &self,
+        task_id: &TaskId,
+        status: TaskStatus,
+    ) -> Result<(), MemoryError> {
+        let idx = self.task_index.read();
+        let (dag_id, step_idx) = idx
+            .get(task_id)
+            .cloned()
+            .ok_or_else(|| MemoryError::NotFound(format!("task {}", task_id.as_str())))?;
+        drop(idx);
+        let mut dags = self.dags.write();
+        let dag = dags
+            .get_mut(&dag_id)
+            .ok_or_else(|| MemoryError::NotFound(format!("dag {}", dag_id.as_str())))?;
+        let node = dag
+            .nodes
+            .get_mut(step_idx)
+            .ok_or_else(|| MemoryError::NotFound(format!("step {step_idx}")))?;
+        node.status = status;
+        Ok(())
+    }
+
+    async fn task_commit_dag(
+        &self,
+        plan: &ProposedPlan,
+    ) -> Result<CommittedPlan, MemoryError> {
+        let dag_id = DagId::new();
+        let root_task_id = TaskId::new();
+        let nodes: Vec<TaskNode> = plan
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(i, step)| TaskNode {
+                id: TaskId::new(),
+                step_index: i,
+                status: if step.deps.is_empty() {
+                    TaskStatus::Ready
+                } else {
+                    TaskStatus::Pending
+                },
+                deps: step.deps.clone(),
+            })
+            .collect();
+        let step_texts: Vec<String> = plan.steps.iter().map(|s| s.text.clone()).collect();
+        // 反查索引
+        {
+            let mut idx = self.task_index.write();
+            for node in &nodes {
+                idx.insert(node.id.clone(), (dag_id.clone(), node.step_index));
+            }
+        }
+        let steps_committed = nodes.len();
+        let incomplete = plan.truncated;
+        {
+            let mut dags = self.dags.write();
+            dags.insert(
+                dag_id.clone(),
+                StoredDag {
+                    dag_id: dag_id.clone(),
+                    root_task_id: root_task_id.clone(),
+                    nodes,
+                    step_texts,
+                },
+            );
+        }
+        Ok(CommittedPlan {
+            dag_id,
+            root_task_id,
+            steps_committed,
+            incomplete,
+        })
+    }
+
+    // ── 文档导出 ───────────────────────────────────────────────
+
+    async fn export_docs(&self, scope: &ExportScope) -> Result<Vec<DocSection>, MemoryError> {
+        let mut out = Vec::new();
+        // 1. 自管记忆（按 session 过滤）
+        {
+            let mem = self.auto_mem.read();
+            let mut entries: Vec<&MemoryEntry> = mem
+                .values()
+                .filter(|e| {
+                    scope
+                        .session_id
+                        .as_ref()
+                        .map(|sid| *sid == e.source_session)
+                        .unwrap_or(true)
+                })
+                .collect();
+            entries.sort_by_key(|e| e.created_at);
+            if !entries.is_empty() {
+                let mut content = String::new();
+                for e in &entries {
+                    content.push_str(&format!(
+                        "- [{:?}] (conf={:.2}) {}\n",
+                        e.kind, e.confidence, e.content
+                    ));
+                }
+                out.push(DocSection {
+                    heading: "Auto Memories".to_string(),
+                    content,
+                    source: "alfred-memory:auto_mem".to_string(),
+                });
+            }
+        }
+        // 2. KG 实体 + 关系
+        {
+            let ents = self.entities.read();
+            let rels = self.relations.read();
+            if !ents.is_empty() {
+                let mut content = String::new();
+                for s in ents.values() {
+                    content.push_str(&format!(
+                        "- [{:?}] {} (meta={})\n",
+                        s.entity.kind, s.entity.content, s.entity.metadata
+                    ));
+                }
+                if scope.include_relations && !rels.is_empty() {
+                    content.push_str("\nRelations:\n");
+                    for r in rels.iter() {
+                        content.push_str(&format!(
+                            "- {} -[{:?}]-> {}\n",
+                            r.from, r.kind, r.to
+                        ));
+                    }
+                }
+                out.push(DocSection {
+                    heading: "Knowledge Graph".to_string(),
+                    content,
+                    source: "alfred-memory:kg".to_string(),
+                });
+            }
+        }
+        // 3. DAG（可选）
+        if let Some(dag_id) = &scope.dag_id {
+            let dags = self.dags.read();
+            if let Some(dag) = dags.get(dag_id) {
+                let mut content = String::new();
+                for (i, text) in dag.step_texts.iter().enumerate() {
+                    let status = dag
+                        .nodes
+                        .get(i)
+                        .map(|n| format!("{:?}", n.status))
+                        .unwrap_or_else(|| "?".into());
+                    content.push_str(&format!("{i}. [{status}] {text}\n"));
+                }
+                out.push(DocSection {
+                    heading: "Task DAG".to_string(),
+                    content,
+                    source: format!("alfred-memory:dag:{}", dag_id.as_str()),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn export_dag(&self, dag_id: &DagId) -> Result<String, MemoryError> {
+        let dags = self.dags.read();
+        let dag = dags
+            .get(dag_id)
+            .ok_or_else(|| MemoryError::NotFound(format!("dag {}", dag_id.as_str())))?;
+        let mut dot = String::new();
+        dot.push_str("digraph plan {\n");
+        dot.push_str("  rankdir=TB;\n");
+        dot.push_str("  node [shape=box, style=rounded];\n");
+        // 节点
+        for node in &dag.nodes {
+            let label = dag
+                .step_texts
+                .get(node.step_index)
+                .cloned()
+                .unwrap_or_default();
+            let escaped = label.replace('"', "\\\"");
+            let color = match node.status {
+                TaskStatus::Done => "lightgreen",
+                TaskStatus::Running => "lightyellow",
+                TaskStatus::Failed => "lightcoral",
+                TaskStatus::Skipped => "lightgray",
+                TaskStatus::Ready => "lightblue",
+                TaskStatus::Pending => "white",
+            };
+            dot.push_str(&format!(
+                "  t{} [label=\"{}: {}\", fillcolor={}];\n",
+                node.step_index, node.step_index, escaped, color
+            ));
+        }
+        // 依赖边
+        for node in &dag.nodes {
+            for &dep in &node.deps {
+                dot.push_str(&format!("  t{} -> t{};\n", dep, node.step_index));
+            }
+        }
+        dot.push_str("}\n");
+        Ok(dot)
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 辅助：Markdown 段落解析
+// ═══════════════════════════════════════════════════════════════
+
+/// 简单 Markdown 段落解析：每个 `#`/`##`/`###` 标题切一段。
+/// 无标题的内容归入 "Overview"。
+fn parse_markdown_sections(body: &str, source: &str) -> Vec<DocSection> {
+    let mut sections = Vec::new();
+    let mut current_heading: Option<String> = None;
+    let mut current_body = String::new();
+
+    let flush = |sections: &mut Vec<DocSection>, heading: &mut Option<String>, body: &mut String| {
+        if !body.is_empty() {
+            sections.push(DocSection {
+                heading: heading.take().unwrap_or_else(|| "Overview".to_string()),
+                content: std::mem::take(body),
+                source: source.to_string(),
+            });
+        }
+    };
+
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            flush(&mut sections, &mut current_heading, &mut current_body);
+            current_heading = Some(rest.trim().to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("## ") {
+            flush(&mut sections, &mut current_heading, &mut current_body);
+            current_heading = Some(rest.trim().to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("### ") {
+            flush(&mut sections, &mut current_heading, &mut current_body);
+            current_heading = Some(rest.trim().to_string());
+        } else {
+            current_body.push_str(line);
+            current_body.push('\n');
+        }
+    }
+    flush(&mut sections, &mut current_heading, &mut current_body);
+    sections
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 测试
+// ═══════════════════════════════════════════════════════════════
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alfred_proto::{EntityKind, MemoryKind, PlanStep, RelationKind, SessionId};
+    use chrono::Utc;
+
+    fn scope(min_score: f32, max_results: usize) -> RecallScope {
+        RecallScope {
+            min_score,
+            decay_factor: 0.9,
+            max_results,
+        }
+    }
+
+    fn make_entry(content: &str, kind: MemoryKind) -> MemoryEntry {
+        MemoryEntry {
+            id: MemoryId::new(),
+            kind,
+            content: content.to_string(),
+            source_session: SessionId::new(),
+            confidence: 0.8,
+            created_at: Utc::now(),
+        }
+    }
+
+    fn make_entity(id: &str, content: &str, kind: EntityKind) -> MemoryEntity {
+        MemoryEntity {
+            id: id.to_string(),
+            kind,
+            content: content.to_string(),
+            metadata: serde_json::Value::Null,
+        }
+    }
+
+    #[tokio::test]
+    async fn store_and_recall_auto() {
+        let eng = InMemoryMemoryEngine::new();
+        let e1 = make_entry("Use tokio for async runtime", MemoryKind::Pattern);
+        let e2 = make_entry("Avoid unwrap in production code", MemoryKind::Pitfall);
+        let id1 = eng.store_auto(e1.clone()).await.unwrap();
+        let _id2 = eng.store_auto(e2).await.unwrap();
+        assert_eq!(id1.as_str(), e1.id.as_str());
+
+        let res = eng
+            .recall_auto("tokio async", &scope(0.3, 10))
+            .await
+            .unwrap();
+        assert!(!res.is_empty());
+        assert_eq!(res[0].content, "Use tokio for async runtime");
+    }
+
+    #[tokio::test]
+    async fn recall_auto_respects_max_results() {
+        let eng = InMemoryMemoryEngine::new();
+        for i in 0..5 {
+            let e = make_entry(&format!("pattern {i} rust async"), MemoryKind::Pattern);
+            eng.store_auto(e).await.unwrap();
+        }
+        let res = eng
+            .recall_auto("rust async", &scope(0.0, 2))
+            .await
+            .unwrap();
+        assert_eq!(res.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn kg_upsert_and_query() {
+        let eng = InMemoryMemoryEngine::new();
+        let e1 = make_entity("api:tokio", "Tokio async runtime", EntityKind::Api);
+        let e2 = make_entity(
+            "api:reqwest",
+            "HTTP client built on tokio",
+            EntityKind::Api,
+        );
+        eng.kg_upsert(
+            e1.clone(),
+            vec![MemoryRelation {
+                from: "api:reqwest".to_string(),
+                to: "api:tokio".to_string(),
+                kind: RelationKind::DependsOn,
+            }],
+        )
+        .await
+        .unwrap();
+        eng.kg_upsert(e2.clone(), vec![])
+            .await
+            .unwrap();
+
+        let q = KgQuery {
+            query: "tokio".to_string(),
+            scope: scope(0.1, 10),
+            entity_kinds: None,
+        };
+        let res = eng.kg_query(&q).await.unwrap();
+        assert!(res.total >= 1);
+        assert!(res.entities.iter().any(|se| se.entity.id == "api:tokio"));
+        // reqwest 通过关系被召回，但只有内容匹配才计入分数
+        let reqwest_match = res
+            .entities
+            .iter()
+            .find(|se| se.entity.id == "api:reqwest")
+            .expect("reqwest should match tokio keyword via content");
+        assert!(!reqwest_match.matched_relations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn kg_upsert_dedups_relations() {
+        let eng = InMemoryMemoryEngine::new();
+        let e = make_entity("e1", "entity one", EntityKind::Concept);
+        let r = MemoryRelation {
+            from: "e1".to_string(),
+            to: "e2".to_string(),
+            kind: RelationKind::Calls,
+        };
+        eng.kg_upsert(e.clone(), vec![r.clone()])
+            .await
+            .unwrap();
+        eng.kg_upsert(e, vec![r]).await.unwrap();
+        let rels = eng.relations.read();
+        assert_eq!(rels.iter().filter(|x| x.from == "e1").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn kg_scoped_recall_scores_and_filters() {
+        let eng = InMemoryMemoryEngine::new();
+        let e = make_entity("p1", "pattern tokio runtime", EntityKind::Pattern);
+        eng.kg_upsert(e, vec![]).await.unwrap();
+        let res = eng
+            .kg_scoped_recall("tokio", &scope(0.5, 10))
+            .await
+            .unwrap();
+        assert_eq!(res.len(), 1);
+        assert!(res[0].score >= 0.5);
+
+        let res_miss = eng
+            .kg_scoped_recall("nonexistent", &scope(0.5, 10))
+            .await
+            .unwrap();
+        assert!(res_miss.is_empty());
+    }
+
+    #[tokio::test]
+    async fn task_dag_commit_and_frontier() {
+        let eng = InMemoryMemoryEngine::new();
+        let plan = ProposedPlan {
+            title: "test".into(),
+            steps: vec![
+                PlanStep {
+                    text: "step 0".into(),
+                    deps: vec![],
+                },
+                PlanStep {
+                    text: "step 1".into(),
+                    deps: vec![0],
+                },
+                PlanStep {
+                    text: "step 2".into(),
+                    deps: vec![1],
+                },
+            ],
+            truncated: false,
+        };
+        let committed = eng.task_commit_dag(&plan).await.unwrap();
+        assert_eq!(committed.steps_committed, 3);
+        assert!(!committed.incomplete);
+
+        // frontier：只有 step 0 是 Ready
+        let frontier = eng
+            .task_frontier(&committed.dag_id)
+            .await
+            .unwrap();
+        assert_eq!(frontier.len(), 1);
+        assert_eq!(frontier[0].step_index, 0);
+
+        // 完成 step 0 后，step 1 进入 frontier
+        eng.task_update(&frontier[0].id, TaskStatus::Done)
+            .await
+            .unwrap();
+        let frontier2 = eng
+            .task_frontier(&committed.dag_id)
+            .await
+            .unwrap();
+        assert_eq!(frontier2.len(), 1);
+        assert_eq!(frontier2[0].step_index, 1);
+    }
+
+    #[tokio::test]
+    async fn task_frontier_missing_dag_errors() {
+        let eng = InMemoryMemoryEngine::new();
+        let err = eng
+            .task_frontier(&DagId::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MemoryError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn task_update_unknown_task_errors() {
+        let eng = InMemoryMemoryEngine::new();
+        let err = eng
+            .task_update(&TaskId::new(), TaskStatus::Done)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MemoryError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn export_docs_contains_memories_and_kg() {
+        let eng = InMemoryMemoryEngine::new();
+        eng.store_auto(make_entry("pattern X", MemoryKind::Pattern))
+            .await
+            .unwrap();
+        eng.kg_upsert(
+            make_entity("c1", "concept X", EntityKind::Concept),
+            vec![MemoryRelation {
+                from: "c1".to_string(),
+                to: "c2".to_string(),
+                kind: RelationKind::PartOf,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let scope = ExportScope {
+            session_id: None,
+            dag_id: None,
+            include_relations: true,
+        };
+        let docs = eng.export_docs(&scope).await.unwrap();
+        assert_eq!(docs.len(), 2);
+        assert!(docs.iter().any(|d| d.heading == "Auto Memories"));
+        assert!(docs.iter().any(|d| d.heading == "Knowledge Graph"));
+        let kg = docs
+            .iter()
+            .find(|d| d.heading == "Knowledge Graph")
+            .unwrap();
+        assert!(kg.content.contains("Relations:"));
+    }
+
+    #[tokio::test]
+    async fn export_dag_produces_dot() {
+        let eng = InMemoryMemoryEngine::new();
+        let plan = ProposedPlan {
+            title: "t".into(),
+            steps: vec![
+                PlanStep {
+                    text: "first".into(),
+                    deps: vec![],
+                },
+                PlanStep {
+                    text: "second".into(),
+                    deps: vec![0],
+                },
+            ],
+            truncated: false,
+        };
+        let committed = eng.task_commit_dag(&plan).await.unwrap();
+        let dot = eng.export_dag(&committed.dag_id).await.unwrap();
+        assert!(dot.starts_with("digraph plan"));
+        assert!(dot.contains("t0 -> t1;"));
+        assert!(dot.contains("first"));
+    }
+
+    #[tokio::test]
+    async fn export_dag_missing_errors() {
+        let eng = InMemoryMemoryEngine::new();
+        let err = eng.export_dag(&DagId::new()).await.unwrap_err();
+        assert!(matches!(err, MemoryError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn load_project_memory_missing_returns_empty() {
+        let tmp = std::env::temp_dir().join(format!(
+            "alfred-mem-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let eng = InMemoryMemoryEngine::new();
+        let pm = eng.load_project_memory(&tmp).await.unwrap();
+        assert!(pm.sections.is_empty());
+    }
+
+    #[tokio::test]
+    async fn load_project_memory_parses_claude_md() {
+        let dir = std::env::temp_dir().join(format!(
+            "alfred-mem-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("CLAUDE.md");
+        std::fs::write(
+            &path,
+            "# Project\n\nThis is project context.\n\n## Rules\n\n- rule 1\n",
+        )
+        .unwrap();
+
+        let eng = InMemoryMemoryEngine::new();
+        let pm = eng.load_project_memory(&dir).await.unwrap();
+        assert_eq!(pm.sections.len(), 2);
+        assert_eq!(pm.sections[0].heading, "Project");
+        assert_eq!(pm.sections[1].heading, "Rules");
+        assert!(pm.sections[1].content.contains("rule 1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

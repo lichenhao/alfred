@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "alfred-config"
 version = "0.1.0"
 edition.workspace = true
@@ -6,3 +6,10 @@ rust-version.workspace = true
 
 [dependencies]
 alfred-proto = { path = "../alfred-proto" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+notify = { workspace = true }
+parking_lot = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
