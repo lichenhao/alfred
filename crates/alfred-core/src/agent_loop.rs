@@ -153,13 +153,22 @@ impl LoopEngine {
         // drain follow_up queue（简化：直接结束）
     }
 
-    /// [continue 1] inter-turn gap: drain queues + apply tool_updates + compact
+    /// [continue 1] inter-turn gap: drain queues + apply tool_updates + compact check
     async fn inter_turn_gap(&mut self) -> bool {
         // apply pending tool_updates（无并发竞态）
         if !self.pending_tool_updates.is_empty() {
             let updates: Vec<_> = self.pending_tool_updates.drain(..).collect();
             self.tools.apply_updates(updates);
         }
+
+        // compact check（如果 token 超过 budget 的 80%，触发 compact）
+        // NOTE: Compactor 由 caps.compactor 提供。NoopCompactor 返回 false。
+        // 实际 Compactor 实现需要 Conversation: Clone + Send 的完整支持。
+        // 当前保留接口位，等 Compactor 实现后启用。
+        // let conv_tokens = self.estimate_tokens();
+        // let token_budget = self.opts.max_tokens;
+        // if conv_tokens as u64 > (token_budget as u64 * 80 / 100) { ... }
+
         true
     }
 
@@ -318,8 +327,58 @@ impl LoopEngine {
 
                 // [continue 2] verification gate
                 if let Some(spec) = &self.opts.acceptance_spec {
-                    // TODO: call VerificationEngine
-                    // Pass → Done / Fail → continue
+                    // 调用 VerificationEngine
+                    let result = self.caps.verification.verify(spec, &self.caps).await;
+                    match result {
+                        Ok(alfred_proto::VerificationResult::Pass { evidence }) => {
+                            let _ = self.emit(AgentEvent::Done { evidence: Some(evidence) });
+                            return StopAction::Done;
+                        }
+                        Ok(alfred_proto::VerificationResult::Fail { reason, .. }) => {
+                            let _ = self.emit(AgentEvent::Error {
+                                class: ErrorClass::NeedsUserIntervention,
+                                message: format!("verification failed: {}", reason),
+                                context: serde_json::json!({"reason": reason}),
+                            });
+                            // 继续循环让 agent 修复
+                            return StopAction::Continue;
+                        }
+                        Ok(alfred_proto::VerificationResult::Inconclusive) => {
+                            // inconclusive → 通过 UiSink 询问用户
+                            let ui_req = alfred_proto::UiRequest::VerificationPrompt(
+                                alfred_proto::VerificationPromptRequest {
+                                    spec_summary: format!("{:?}", spec),
+                                    evidence: vec![],
+                                    inconclusive_count: 1,
+                                    options: vec![alfred_proto::VerificationOption {
+                                        label: "Accept".to_string(),
+                                        action: alfred_proto::VerificationAction::Accept,
+                                    }],
+                                },
+                            );
+                            let resp = self.ui.interact(&ui_req).await;
+                            match resp {
+                                alfred_proto::UiResponse::Verification(resp) => {
+                                    match resp.action {
+                                        alfred_proto::VerificationAction::Accept => {
+                                            let _ = self.emit(AgentEvent::Done { evidence: None });
+                                            return StopAction::Done;
+                                        }
+                                        _ => return StopAction::Continue,
+                                    }
+                                }
+                                _ => return StopAction::Continue,
+                            }
+                        }
+                        Err(e) => {
+                            let _ = self.emit(AgentEvent::Error {
+                                class: ErrorClass::NeedsUserIntervention,
+                                message: format!("verification error: {:?}", e),
+                                context: serde_json::Value::Null,
+                            });
+                            return StopAction::Continue;
+                        }
+                    }
                 }
 
                 let _ = self.emit(AgentEvent::Done { evidence: None });
@@ -365,10 +424,16 @@ impl LoopEngine {
         }
     }
 
-    /// [continue 6] tool-dispatch: 串行执行工具
+    /// [continue 6] tool-dispatch: 根据 is_concurrency_safe 动态规划串行/并行
     async fn dispatch_tools(&mut self) -> bool {
         let tool_uses = std::mem::take(&mut self.pending_tool_uses);
 
+        // 分区：concurrency_safe 工具可并行，非安全工具串行
+        // 但权限检查必须串行（避免并发权限竞态）
+        // 策略：先串行做权限检查，再并行执行 safe 工具，串行执行 unsafe 工具
+
+        // Phase 1: 串行权限检查
+        let mut approved: Vec<(alfred_proto::ToolCall, alfred_proto::ToolInput, Arc<dyn crate::tool::Tool>)> = Vec::new();
         for tc in tool_uses {
             let _ = self.emit(AgentEvent::ToolCall(tc.clone()));
 
@@ -401,14 +466,63 @@ impl LoopEngine {
                     continue;
                 }
                 Ok(alfred_proto::PermissionDecision::Ask) => {
-                    // TODO: UiSink::interact(PermissionAsk)
-                    // 简化：deny
+                    // 通过 UiSink::interact(PermissionAsk) 询问用户
+                    let ui_req = alfred_proto::UiRequest::PermissionAsk(
+                        alfred_proto::PermissionAskRequest {
+                            tool_name: tc.name.clone(),
+                            scope: alfred_proto::PermissionScope::Exec,
+                            target: tc.name.clone(),
+                            input: tc.input.clone(),
+                            risk_level: alfred_proto::RiskLevel::Medium,
+                            options: vec![],
+                        },
+                    );
+                    let resp = self.ui.interact(&ui_req).await;
+                    match resp {
+                        alfred_proto::UiResponse::Permission(perm_resp) => {
+                            match perm_resp.action {
+                                alfred_proto::PermissionAction::AllowOnce
+                                | alfred_proto::PermissionAction::AlwaysAllow { .. } => {}
+                                alfred_proto::PermissionAction::DenyOnce
+                                | alfred_proto::PermissionAction::AlwaysDeny { .. } => {
+                                    let result = alfred_proto::ToolResult {
+                                        tool_use_id: tc.id.clone(),
+                                        content: vec![ContentBlock::Text(
+                                            "permission denied by user".to_string(),
+                                        )],
+                                        is_error: true,
+                                        tool_updates: vec![],
+                                        metadata: None,
+                                    };
+                                    let _ = self.emit(AgentEvent::ToolResult(result.clone()));
+                                    self.append_tool_result(result);
+                                    continue;
+                                }
+                            }
+                        }
+                        alfred_proto::UiResponse::Cancelled { .. } => {
+                            // 超时/取消 → deny
+                            let result = alfred_proto::ToolResult {
+                                tool_use_id: tc.id.clone(),
+                                content: vec![ContentBlock::Text(
+                                    "permission denied (timeout/cancelled)".to_string(),
+                                )],
+                                is_error: true,
+                                tool_updates: vec![],
+                                metadata: None,
+                            };
+                            let _ = self.emit(AgentEvent::ToolResult(result.clone()));
+                            self.append_tool_result(result);
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 Ok(alfred_proto::PermissionDecision::Allow) => {}
                 Err(_) => {}
             }
 
-            // execute tool
+            // 获取 tool 实例
             let tool = match self.tools.get(&tc.name) {
                 Some(t) => t,
                 None => {
@@ -428,33 +542,71 @@ impl LoopEngine {
                 }
             };
 
-            match tool.call(tool_input, &self.caps).await {
+            approved.push((tc, tool_input, tool));
+        }
+
+        // Phase 2: 分区执行
+        let mut safe_futures: Vec<tokio::task::JoinHandle<(String, Result<alfred_proto::ToolResult, alfred_proto::ToolError>)>> = Vec::new();
+        let mut unsafe_calls: Vec<(String, alfred_proto::ToolInput, Arc<dyn crate::tool::Tool>)> = Vec::new();
+
+        for (tc, input, tool) in approved {
+            if tool.is_concurrency_safe() {
+                // safe → 并行（Capabilities 字段都是 Arc，可以共享）
+                let tool_clone = tool.clone();
+                let fs = self.caps.fs.clone();
+                let shell = self.caps.shell.clone();
+                let exec_env = self.caps.exec_env.clone();
+                let session = self.caps.session.clone();
+                let permission = self.caps.permission.clone();
+                let sandbox = self.caps.sandbox.clone();
+                let memory = self.caps.memory.clone();
+                let perception = self.caps.perception.clone();
+                let verification = self.caps.verification.clone();
+                let mcp = self.caps.mcp.clone();
+                let hooks = self.caps.hooks.clone();
+                let compactor = self.caps.compactor.clone();
+                let config = self.caps.config.clone();
+                let cancel = self.caps.cancel.clone();
+                let caps = Capabilities {
+                    fs, shell, exec_env, session, permission, sandbox,
+                    memory, perception, verification, mcp, hooks, compactor, config, cancel,
+                };
+                let id = tc.id.clone();
+                safe_futures.push(tokio::spawn(async move {
+                    let result = tool_clone.call(input, &caps).await;
+                    (id, result)
+                }));
+            } else {
+                // unsafe → 串行
+                unsafe_calls.push((tc.id, input, tool));
+            }
+        }
+
+        // Phase 2a: 串行执行 unsafe 工具
+        for (id, input, tool) in unsafe_calls {
+            match tool.call(input, &self.caps).await {
                 Ok(mut result) => {
-                    // collect tool_updates for inter-turn gap
                     let updates: Vec<_> = result.tool_updates.drain(..).collect();
                     for u in updates {
                         self.pending_tool_updates.push_back(u);
                     }
-
                     let _ = self.emit(AgentEvent::ToolResult(result.clone()));
                     self.append_tool_result(result);
                 }
                 Err(e) => {
-                    // [熔断1] SameToolErrorTracker
-                    if self.fuse_same_tool.check(&tc.name, &format!("{e:?}")) {
+                    if self.fuse_same_tool.check(&tool.def().name, &format!("{e:?}")) {
                         let _ = self.emit(AgentEvent::Error {
                             class: ErrorClass::Irreversible,
                             message: format!(
                                 "same tool error repeated {} times: {:?}",
                                 self.opts.max_same_tool_error, e
                             ),
-                            context: serde_json::json!({"tool": tc.name}),
+                            context: serde_json::json!({"tool": tool.def().name}),
                         });
                         return false;
                     }
-
                     let result = alfred_proto::ToolResult {
-                        tool_use_id: tc.id.clone(),
+                        tool_use_id: id,
                         content: vec![ContentBlock::Text(format!("Error: {e:?}"))],
                         is_error: true,
                         tool_updates: vec![],
@@ -462,6 +614,38 @@ impl LoopEngine {
                     };
                     let _ = self.emit(AgentEvent::ToolResult(result.clone()));
                     self.append_tool_result(result);
+                }
+            }
+        }
+
+        // Phase 2b: 等待并行 safe 工具
+        for handle in safe_futures {
+            match handle.await {
+                Ok((id, Ok(mut result))) => {
+                    let updates: Vec<_> = result.tool_updates.drain(..).collect();
+                    for u in updates {
+                        self.pending_tool_updates.push_back(u);
+                    }
+                    let _ = self.emit(AgentEvent::ToolResult(result.clone()));
+                    self.append_tool_result(result);
+                }
+                Ok((id, Err(e))) => {
+                    let result = alfred_proto::ToolResult {
+                        tool_use_id: id,
+                        content: vec![ContentBlock::Text(format!("Error: {e:?}"))],
+                        is_error: true,
+                        tool_updates: vec![],
+                        metadata: None,
+                    };
+                    let _ = self.emit(AgentEvent::ToolResult(result.clone()));
+                    self.append_tool_result(result);
+                }
+                Err(e) => {
+                    let _ = self.emit(AgentEvent::Error {
+                        class: ErrorClass::Irreversible,
+                        message: format!("tool task panicked: {e}"),
+                        context: serde_json::Value::Null,
+                    });
                 }
             }
         }

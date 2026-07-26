@@ -75,9 +75,22 @@ impl UiSink for MockUiSink {
         self.events.write().push(event.clone());
     }
 
-    async fn interact(&self, _req: &UiRequest) -> UiResponse {
-        UiResponse::Cancelled {
-            reason: CancelReason::UserCancelled,
+    async fn interact(&self, req: &UiRequest) -> UiResponse {
+        match req {
+            UiRequest::PermissionAsk(_) => UiResponse::Permission(alfred_proto::PermissionResponse {
+                action: alfred_proto::PermissionAction::AllowOnce,
+                remember: false,
+            }),
+            UiRequest::VerificationPrompt(_) => UiResponse::Verification(alfred_proto::VerificationResponse {
+                action: alfred_proto::VerificationAction::Accept,
+            }),
+            UiRequest::PlanApproval(_) => UiResponse::PlanApproval(alfred_proto::PlanApprovalResponse {
+                action: alfred_proto::PlanAction::Approve,
+                modified_plan: None,
+            }),
+            _ => UiResponse::Cancelled {
+                reason: CancelReason::UserCancelled,
+            },
         }
     }
 }
@@ -362,4 +375,210 @@ async fn test_single_turn_text_only_loop() {
     // 验证 session 中有 assistant 消息
     let sess_read = sess.read();
     assert!(!sess_read.conversation.messages.is_empty(), "no messages in session");
+}
+
+// ═══ 新增特性测试 ═══
+
+/// 辅助函数：构建完整测试环境
+fn build_test_env(provider_text: &str) -> (Arc<RwLock<Session>>, Arc<dyn Provider>, Arc<ToolRegistry>, Capabilities, Arc<MockUiSink>, Arc<ModelRouter>) {
+    let provider = Arc::new(MockProvider {
+        response_text: provider_text.to_string(),
+    });
+    let ui = Arc::new(MockUiSink {
+        events: RwLock::new(vec![]),
+    });
+    let tools = Arc::new(ToolRegistry::new());
+
+    let session_handle = Arc::new(MockSessionHandle {
+        id: SessionId::new(),
+        messages: RwLock::new(vec![]),
+    });
+
+    let caps = Capabilities::minimal(
+        Arc::new(MockFileSystem),
+        Arc::new(MockShell),
+        Arc::new(MockExecutionEnv {
+            cwd: std::path::PathBuf::from("/tmp"),
+        }),
+        session_handle,
+        Arc::new(MockPermissionEngine),
+        Arc::new(MockSandboxEngine),
+        Arc::new(MockConfigSource),
+    );
+
+    let catalog = Arc::new(ModelCatalog::new());
+    catalog.register(ModelDesc {
+        id: "mock-model".to_string(),
+        provider: "mock".to_string(),
+        display_name: "Mock".to_string(),
+        tier: ModelTier::Standard,
+        context_window: 200000,
+        max_output_tokens: 16384,
+        pricing: Pricing {
+            input_per_mtok: 0.0, output_per_mtok: 0.0,
+            cache_write_per_mtok: 0.0, cache_read_per_mtok: 0.0,
+        },
+        caps: ModelCaps {
+            supports_vision: false, supports_tool_use: false,
+            supports_cache_control: false, supports_parallel_tool_use: false,
+            supports_thinking: false, supports_json_mode: false,
+        },
+        thinking: ThinkingSpec {
+            format: ThinkingFormat::None,
+            level_map: ThinkingLevelMap::default(),
+            default_level: ThinkingLevel::Off,
+        },
+        aliases: vec![],
+    });
+    let router = Arc::new(ModelRouter::new(
+        catalog,
+        RouterConfig {
+            default_model: "mock-model".to_string(),
+            fallback_model: None,
+            task_routing: std::collections::HashMap::new(),
+            complexity_routing: ComplexityRouting {
+                enabled: false,
+                assessor: ComplexityAssessor::Heuristic,
+                rules: vec![],
+            },
+            subagent_model: SubagentModelPolicy::Inherit,
+        },
+    ));
+
+    let sess = Arc::new(RwLock::new(Session {
+        id: SessionId::new(),
+        conversation: Conversation::new(),
+        config: SessionConfig {
+            model: None, fallback_model: None, thinking_level: None,
+            max_iterations: 10, max_continuations: 3, cost_budget_usd: None,
+            acceptance_spec: None,
+        },
+        usage: Usage::zero(),
+        permission_rules: vec![],
+        active_tools: std::collections::HashSet::new(),
+        task_dag_id: None,
+        goal_ref: None,
+        mode: SessionMode::Normal,
+        injection: injection::InjectionChannels {
+            steer: tokio::sync::mpsc::channel(1).1,
+            interrupt: CancellationToken::new(),
+            follow_up: tokio::sync::mpsc::channel(1).1,
+            next_turn: tokio::sync::mpsc::channel(1).1,
+            mode: injection::QueueMode::All,
+            steer_propagation: injection::SteerPropagation::None,
+        },
+        boundary: 0,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    }));
+
+    (sess, provider, tools, caps, ui, router)
+}
+
+/// 收集事件直到 Done/Error
+async fn collect_events(stream: &mut alfred_core::AgentStream) -> Vec<AgentEvent> {
+    let mut events = vec![];
+    while let Some(result) = stream.next().await {
+        match result {
+            Ok(event) => {
+                let is_done = matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. });
+                events.push(event);
+                if is_done { break; }
+            }
+            Err(_) => break,
+        }
+    }
+    events
+}
+
+#[tokio::test]
+async fn test_verification_gate_with_acceptance_spec() {
+    // 验证 acceptance_spec 存在时调用 VerificationEngine
+    // NoopVerificationEngine 返回 Inconclusive → UiSink interact → Accept → Done
+    let (sess, provider, tools, caps, ui, router) = build_test_env("verified response");
+
+    let opts = LoopOptions {
+        acceptance_spec: Some(alfred_proto::AcceptanceSpec {
+            criteria: vec![alfred_proto::Criterion {
+                description: "test".to_string(),
+                check_name: "test_check".to_string(),
+                required: true,
+            }],
+            judge: None,
+            verification_agent: false,
+        }),
+        ..LoopOptions::with_defaults()
+    };
+
+    let mut stream = AgentLoop::run(sess, provider, tools, caps, ui.clone(), router, opts);
+    let events = collect_events(&mut stream).await;
+
+    // 应该有 Done 事件（通过 verification gate）
+    assert!(
+        events.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
+        "expected Done event with acceptance_spec, got: {:?}",
+        events.iter().map(|e| format!("{:?}", e)).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn test_max_iterations_fuse() {
+    // 验证 max_iterations 熔断
+    let (sess, provider, tools, caps, ui, router) = build_test_env("looping");
+
+    let opts = LoopOptions {
+        max_iterations: 1,
+        ..LoopOptions::with_defaults()
+    };
+
+    let mut stream = AgentLoop::run(sess, provider, tools, caps, ui.clone(), router, opts);
+    let events = collect_events(&mut stream).await;
+
+    // 应该有 Error 事件（max iterations exceeded）
+    assert!(
+        events.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
+        "expected Error event for max iterations"
+    );
+}
+
+#[tokio::test]
+async fn test_tool_registry_empty() {
+    // 验证空 ToolRegistry 时 AgentLoop 仍能完成
+    let (sess, provider, tools, caps, ui, router) = build_test_env("no tools needed");
+
+    let mut stream = AgentLoop::run(
+        sess, provider, tools, caps, ui.clone(), router,
+        LoopOptions::with_defaults(),
+    );
+    let events = collect_events(&mut stream).await;
+
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { .. })));
+}
+
+#[tokio::test]
+async fn test_event_sequence_order() {
+    // 验证事件序列顺序：MessageStart → MessageDelta → MessageStop → Done
+    let (sess, provider, tools, caps, ui, router) = build_test_env("ordered");
+
+    let mut stream = AgentLoop::run(
+        sess, provider, tools, caps, ui.clone(), router,
+        LoopOptions::with_defaults(),
+    );
+    let events = collect_events(&mut stream).await;
+
+    // 找到各事件索引
+    let start_idx = events.iter().position(|e| matches!(e, AgentEvent::MessageStart { .. }));
+    let delta_idx = events.iter().position(|e| matches!(e, AgentEvent::MessageDelta { .. }));
+    let stop_idx = events.iter().position(|e| matches!(e, AgentEvent::MessageStop));
+    let done_idx = events.iter().position(|e| matches!(e, AgentEvent::Done { .. }));
+
+    assert!(start_idx.is_some(), "missing MessageStart");
+    assert!(delta_idx.is_some(), "missing MessageDelta");
+    assert!(stop_idx.is_some(), "missing MessageStop");
+    assert!(done_idx.is_some(), "missing Done");
+
+    // 验证顺序
+    assert!(start_idx < delta_idx, "MessageStart should come before MessageDelta");
+    assert!(delta_idx < stop_idx, "MessageDelta should come before MessageStop");
+    assert!(stop_idx <= done_idx, "MessageStop should come before or at Done");
 }

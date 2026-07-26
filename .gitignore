@@ -1,2 +1,6 @@
 /target
 /**/target
+
+# 本地测试配置（含 LLM 端点+token，不提交）
+tests/local-test-config.toml
+**/local-test-config.toml
