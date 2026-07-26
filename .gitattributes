@@ -1,0 +1,22 @@
+# Normalize all text files to LF in repo, let git convert to CRLF on checkout on Windows
+* text=auto eol=lf
+
+# Explicitly set common source files to LF
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.sh text eol=lf
+*.ps1 text eol=crlf
+
+# Binary files
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.zip binary
+*.gz binary
