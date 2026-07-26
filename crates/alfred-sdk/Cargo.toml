@@ -1,0 +1,17 @@
+﻿[package]
+name = "alfred-sdk"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+alfred-proto = { path = "../alfred-proto" }
+alfred-core = { path = "../alfred-core" }
+alfred-config = { path = "../alfred-config" }
+alfred-infra = { path = "../alfred-infra" }
+alfred-tools = { path = "../alfred-tools" }
+alfred-permission = { path = "../alfred-permission" }
+alfred-sandbox = { path = "../alfred-sandbox" }
+alfred-memory = { path = "../alfred-memory" }
+alfred-perception = { path = "../alfred-perception" }
+alfred-verification = { path = "../alfred-verification" }

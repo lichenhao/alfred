@@ -1,0 +1,9 @@
+﻿[package]
+name = "alfred-verification"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+alfred-proto = { path = "../alfred-proto" }
+alfred-core = { path = "../alfred-core" }

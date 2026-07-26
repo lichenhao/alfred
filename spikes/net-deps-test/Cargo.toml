@@ -1,0 +1,20 @@
+[package]
+name = "net-deps-test"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[workspace]
+
+[dependencies]
+reqwest = { version = "0.12", features = ["rustls-tls", "stream"] }
+quinn = { version = "0.11", features = ["rustls", "runtime-tokio"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["limit", "timeout", "retry", "buffer"] }
+governor = "0.10"
+tower_governor = "0.8"
+bytes = "1"
+tokio = { version = "1", features = ["full"] }

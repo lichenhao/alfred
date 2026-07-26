@@ -1,0 +1,135 @@
+# alfred 默认配置文件
+# 此文件为编译期默认值（priority 0），用户配置在 user/project/local 层覆盖。
+# 对应 ARCHITECTURE.md §5.5 AlfredConfig struct。
+
+# ── 模型与 Provider ──────────────────────────────────────────
+
+model = "claude-sonnet-4-20250514"
+provider = "anthropic"
+
+# ── Model Routing ────────────────────────────────────────────
+# 对应 ARCHITECTURE.md §6.17.4 RouterConfig
+
+[model_routing]
+default_model = "claude-sonnet-4-20250514"
+# fallback_model = "claude-haiku-4-20250514"  # 529×3 后切换
+
+[model_routing.subagent_model]
+policy = "Inherit"  # Inherit | UseDefault | UseSpecified("model_id")
+
+[model_routing.complexity_routing]
+enabled = false  # MVP 关闭，完整版开启
+
+[model_routing.task_routing]
+# 按任务类型路由（完整版启用）
+# WebSearch = "claude-haiku-4-20250514"
+# BackgroundJob = "claude-haiku-4-20250514"
+
+# ── 预算 ─────────────────────────────────────────────────────
+# 对应 ARCHITECTURE.md §5.5 BudgetConfig
+
+[budget]
+max_cost_usd = 5.0           # USD 闸门（跨 run 累计不重置）
+max_iterations = 50           # 单 run 限
+max_tokens_per_turn = 16384   # 单 turn output 限
+context_window = 200000       # 覆盖由 catalog 探测
+
+# ── Compact ──────────────────────────────────────────────────
+# 对应 ARCHITECTURE.md §5.5 CompactConfig + §10.6
+
+[compact]
+auto_threshold_offset = 13000    # effective - 13K → auto compact
+warn_threshold_offset = 20000    # effective - 20K → warning
+block_threshold_offset = 3000    # effective - 3K → emergency
+max_tool_result_bytes = 8192     # window/8, clamp [8K, 64K]
+
+# ── Permission ───────────────────────────────────────────────
+# 对应 ARCHITECTURE.md §6.6 + §13.6
+
+[permissions]
+# 安全敏感字段：只从 trusted=true 来源取，deny 优先
+# MVP headless 模式：deny-first，关键路径预配置 allow
+
+[permissions.allow]
+# 预配置 allow 规则（glob 匹配）
+read = ["./**"]
+exec = ["cargo", "npm", "node", "git", "rg", "ls", "cat", "grep", "find"]
+
+[permissions.deny]
+# 永远 deny
+exec = ["rm -rf", "sudo", "chmod 777", "dd if=", "mkfs"]
+write = ["/etc/**", "/usr/**", "~/.ssh/**", "**/.env", "**/.env.*"]
+
+[permissions.protected_paths]
+# 永远 ask（MVP headless 无 ask → deny）
+always_ask = ["**/Cargo.toml", "**/package.json", "**/go.mod"]
+
+# ── Sandbox ──────────────────────────────────────────────────
+# 对应 ARCHITECTURE.md §13
+
+[sandbox]
+profile = "standard"  # strict | standard | permissive
+
+[sandbox.file]
+deny_write_patterns = ["/etc/**", "/usr/**", "~/.ssh/**"]
+allow_read_patterns = ["./**"]
+
+[sandbox.command]
+# AST 分析在 Phase 5 sandbox crate 完成后启用
+dangerous_patterns = ["rm -rf", "sudo", "chmod 777", "> /dev/sda"]
+
+[sandbox.net]
+allowed_domains = []
+denied_domains = []
+
+# ── Memory ───────────────────────────────────────────────────
+# 对应 ARCHITECTURE.md §5.5 MemoryConfig（Phase 6 启用）
+
+[memory]
+kg_backend = "Sqlite"  # Sqlite | SqliteWithVector
+autosync_to_kg = true
+consolidator_interval_hours = 24
+consolidator_min_sessions = 5
+
+# ── Prompt ───────────────────────────────────────────────────
+# 对应 ARCHITECTURE.md §8 PromptConfig
+
+[prompt]
+output_style = "concise"
+
+[prompt.override]
+# ALFRED_PROMPT_OVERRIDE_<section>=base64(...) 可覆盖
+# intro = ""
+# role = ""
+
+# ── Net ──────────────────────────────────────────────────────
+# 对应 ARCHITECTURE.md §3.8 NetSchedulerConfig（Phase 9 完整版启用）
+
+[net]
+max_concurrent = 64          # 全局最大并发连接
+max_per_host = 8             # per-host 最大并发
+max_rps = 100                # 全局 RPS 上限
+default_timeout_secs = 30    # 请求超时
+
+[net.backoff]
+base_ms = 500
+max_ms = 32000
+retry_after_header = true
+max_retries = 3
+
+[net.circuit_breaker]
+failure_threshold = 5        # 连续失败 N 次 → 熔断
+cooldown_secs = 60           # 熔断冷却时间
+
+# ── Plugins ──────────────────────────────────────────────────
+# 对应 ARCHITECTURE.md §22（Phase 11 启用）
+
+[plugins]
+search_paths = ["~/.alfred/plugins", "./.alfred/plugins"]
+hot_reload = true
+
+# ── 日志 ─────────────────────────────────────────────────────
+
+[log]
+level = "info"  # debug | info | warn | error
+# ALFRED_LOG="stream:debug,agent:info,*:warn" 按模块过滤

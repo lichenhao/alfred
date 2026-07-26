@@ -1,0 +1,301 @@
+# alfred 默认模型目录
+# 此文件为 ModelCatalog 的初始数据（priority 0），provider /v1/models 探测后增量补充。
+# 对应 ARCHITECTURE.md §6.17.1 ModelDesc + §6.17.2 ThinkingSpec。
+#
+# 字段说明：
+#   tier: Flagship | Standard | Fast | Reasoning
+#   thinking.format: AnthropicReasoningEffort | OpenAiReasoning | DeepSeekBudget | ChatTemplate | None
+#   thinking.level_map: off=null(不支持关闭) | "low"(provider值) | null(不支持该级别)
+#   pricing: 每百万 token 单价 (USD)
+
+# ═══════════════════════════════════════════════════════════════
+# Anthropic
+# ═══════════════════════════════════════════════════════════════
+
+[[models]]
+id = "claude-opus-4-20250514"
+provider = "anthropic"
+display_name = "Claude Opus 4"
+tier = "Flagship"
+context_window = 200000
+max_output_tokens = 32000
+aliases = ["opus", "claude-opus"]
+
+[models.pricing]
+input_per_mtok = 15.0
+output_per_mtok = 75.0
+cache_write_per_mtok = 18.75
+cache_read_per_mtok = 1.50
+
+[models.caps]
+supports_vision = true
+supports_tool_use = true
+supports_cache_control = true
+supports_parallel_tool_use = true
+supports_thinking = true
+supports_json_mode = false
+
+[models.thinking]
+format = "AnthropicReasoningEffort"
+default_level = "high"
+
+[models.thinking.level_map]
+off = null
+minimal = "low"
+low = "low"
+medium = "medium"
+high = "high"
+xhigh = null
+max = null
+
+# ───────────────────────────────────────────────────────────────
+
+[[models]]
+id = "claude-sonnet-4-20250514"
+provider = "anthropic"
+display_name = "Claude Sonnet 4"
+tier = "Standard"
+context_window = 200000
+max_output_tokens = 16384
+aliases = ["sonnet", "claude-sonnet"]
+
+[models.pricing]
+input_per_mtok = 3.0
+output_per_mtok = 15.0
+cache_write_per_mtok = 3.75
+cache_read_per_mtok = 0.30
+
+[models.caps]
+supports_vision = true
+supports_tool_use = true
+supports_cache_control = true
+supports_parallel_tool_use = true
+supports_thinking = true
+supports_json_mode = false
+
+[models.thinking]
+format = "AnthropicReasoningEffort"
+default_level = "medium"
+
+[models.thinking.level_map]
+off = null
+minimal = "low"
+low = "low"
+medium = "medium"
+high = "high"
+xhigh = null
+max = null
+
+# ───────────────────────────────────────────────────────────────
+
+[[models]]
+id = "claude-haiku-4-20250514"
+provider = "anthropic"
+display_name = "Claude Haiku 4"
+tier = "Fast"
+context_window = 200000
+max_output_tokens = 8192
+aliases = ["haiku", "claude-haiku"]
+
+[models.pricing]
+input_per_mtok = 0.80
+output_per_mtok = 4.0
+cache_write_per_mtok = 1.0
+cache_read_per_mtok = 0.08
+
+[models.caps]
+supports_vision = true
+supports_tool_use = true
+supports_cache_control = true
+supports_parallel_tool_use = true
+supports_thinking = true
+supports_json_mode = false
+
+[models.thinking]
+format = "AnthropicReasoningEffort"
+default_level = "low"
+
+[models.thinking.level_map]
+off = null
+minimal = "low"
+low = "low"
+medium = "medium"
+high = "high"
+xhigh = null
+max = null
+
+# ═══════════════════════════════════════════════════════════════
+# OpenAI
+# ═══════════════════════════════════════════════════════════════
+
+[[models]]
+id = "gpt-4o-2024-11-20"
+provider = "openai"
+display_name = "GPT-4o"
+tier = "Standard"
+context_window = 128000
+max_output_tokens = 16384
+aliases = ["gpt-4o", "4o"]
+
+[models.pricing]
+input_per_mtok = 2.50
+output_per_mtok = 10.0
+cache_write_per_mtok = 2.50
+cache_read_per_mtok = 1.25
+
+[models.caps]
+supports_vision = true
+supports_tool_use = true
+supports_cache_control = false
+supports_parallel_tool_use = true
+supports_thinking = false
+supports_json_mode = true
+
+[models.thinking]
+format = "None"
+default_level = "off"
+
+[models.thinking.level_map]
+off = "disabled"
+minimal = null
+low = null
+medium = null
+high = null
+xhigh = null
+max = null
+
+# ───────────────────────────────────────────────────────────────
+
+[[models]]
+id = "o3-2025-04-16"
+provider = "openai"
+display_name = "OpenAI o3"
+tier = "Reasoning"
+context_window = 200000
+max_output_tokens = 100000
+aliases = ["o3"]
+
+[models.pricing]
+input_per_mtok = 10.0
+output_per_mtok = 40.0
+cache_write_per_mtok = 10.0
+cache_read_per_mtok = 2.50
+
+[models.caps]
+supports_vision = true
+supports_tool_use = true
+supports_cache_control = false
+supports_parallel_tool_use = false
+supports_thinking = true
+supports_json_mode = false
+
+[models.thinking]
+format = "OpenAiReasoning"
+default_level = "medium"
+
+[models.thinking.level_map]
+off = null
+minimal = "low"
+low = "low"
+medium = "medium"
+high = "high"
+xhigh = null
+max = null
+
+# ═══════════════════════════════════════════════════════════════
+# DeepSeek
+# ═══════════════════════════════════════════════════════════════
+
+[[models]]
+id = "deepseek-r1"
+provider = "deepseek"
+display_name = "DeepSeek R1"
+tier = "Reasoning"
+context_window = 64000
+max_output_tokens = 8192
+aliases = ["r1", "deepseek-r1"]
+
+[models.pricing]
+input_per_mtok = 0.55
+output_per_mtok = 2.19
+cache_write_per_mtok = 0.15
+cache_read_per_mtok = 0.07
+
+[models.caps]
+supports_vision = false
+supports_tool_use = true
+supports_cache_control = false
+supports_parallel_tool_use = false
+supports_thinking = true
+supports_json_mode = false
+
+[models.thinking]
+format = "DeepSeekBudget"
+default_level = "medium"
+
+[models.thinking.level_map]
+off = "0"
+minimal = "1024"
+low = "4096"
+medium = "16384"
+high = "32768"
+xhigh = "65536"
+max = "131072"
+
+# ───────────────────────────────────────────────────────────────
+
+[[models]]
+id = "deepseek-chat"
+provider = "deepseek"
+display_name = "DeepSeek V3"
+tier = "Standard"
+context_window = 64000
+max_output_tokens = 8192
+aliases = ["deepseek", "v3"]
+
+[models.pricing]
+input_per_mtok = 0.27
+output_per_mtok = 1.10
+cache_write_per_mtok = 0.07
+cache_read_per_mtok = 0.03
+
+[models.caps]
+supports_vision = false
+supports_tool_use = true
+supports_cache_control = false
+supports_parallel_tool_use = true
+supports_thinking = false
+supports_json_mode = false
+
+[models.thinking]
+format = "None"
+default_level = "off"
+
+[models.thinking.level_map]
+off = "disabled"
+minimal = null
+low = null
+medium = null
+high = null
+xhigh = null
+max = null
+
+# ═══════════════════════════════════════════════════════════════
+# 默认路由策略
+# ═══════════════════════════════════════════════════════════════
+
+[routing]
+# 按 tier 的默认 fallback 链
+fallback_chain = [
+    "claude-sonnet-4-20250514",   # Standard → 自身
+    "claude-haiku-4-20250514",    # 降级到 Fast
+]
+
+# 按 TaskCategory 的路由（完整版启用）
+[routing.task_categories]
+WebSearch = "claude-haiku-4-20250514"
+BackgroundJob = "claude-haiku-4-20250514"
+CodeEdit = "claude-sonnet-4-20250514"
+Architecture = "claude-opus-4-20250514"
+Verification = "claude-sonnet-4-20250514"
+DeepReasoning = "o3-2025-04-16"

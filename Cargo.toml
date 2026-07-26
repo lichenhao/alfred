@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/alfred-proto",
+    "crates/alfred-config",
+    "crates/alfred-core",
+    "crates/alfred-permission",
+    "crates/alfred-sandbox",
+    "crates/alfred-memory",
+    "crates/alfred-perception",
+    "crates/alfred-verification",
+    "crates/alfred-infra",
+    "crates/alfred-tools",
+    "crates/alfred-extensions",
+    "crates/alfred-swarm",
+    "crates/alfred-server",
+    "crates/alfred-cli",
+    "crates/alfred-sdk",
+]
+exclude = ["spikes"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+# 共享依赖版本锁定
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bincode = "2"
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+trait-variant = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+thiserror = "2"
+anyhow = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+dashmap = "6"
+parking_lot = "0.12"
+reqwest = { version = "0.12", features = ["rustls-tls", "stream"] }
+quinn = { version = "0.11", features = ["rustls", "runtime-tokio"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["limit", "timeout", "retry", "buffer"] }
+governor = "0.10"
+tower_governor = "0.8"
+axum = { version = "0.8", features = ["ws"] }
+notify = "7"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+ratatui = "0.28"
+rusqlite = { version = "0.31", features = ["bundled"] }
+bumpalo = "3"
+futures = "0.3"
