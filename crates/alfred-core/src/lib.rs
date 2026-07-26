@@ -34,7 +34,7 @@ pub use alfred_proto::*;
 // Re-export core types
 pub use agent_loop::{AgentLoop, AgentStream, ContinuePoint, LoopOptions};
 pub use capability::{Capabilities, ConfigSource, SubagentSpec};
-pub use compactor::{Compactor, CompactError};
+pub use compactor::{Compactor, CompactError, SimpleCompactor};
 pub use exec_env::{ExecutionEnv, Platform};
 pub use fs::{FileSystem, FileMetadata, FsError};
 pub use hook::{Hook, HookRegistry, HookOutcome, StopOutcome, HookError};

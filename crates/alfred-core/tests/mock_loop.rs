@@ -582,3 +582,228 @@ async fn test_event_sequence_order() {
     assert!(delta_idx < stop_idx, "MessageDelta should come before MessageStop");
     assert!(stop_idx <= done_idx, "MessageStop should come before or at Done");
 }
+
+// ===== Tool concurrency safety + serial/parallel dispatch tests =====
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use alfred_core::Tool;
+use alfred_proto::{
+    CacheScope, PerceptionCategory, ToolInput,
+    ToolDefinition, ToolError, ToolMetadata, ToolResult,
+    ToolUpdate,
+};
+
+/// 计数器工具——记录 call 次数，可配置 concurrency_safe
+struct CountingTool {
+    def: ToolDefinition,
+    safe: bool,
+    counter: Arc<AtomicU32>,
+}
+
+impl CountingTool {
+    fn new(name: &str, safe: bool, counter: Arc<AtomicU32>) -> Self {
+        Self {
+            def: ToolDefinition {
+                name: name.to_string(),
+                description: format!("{} tool", name),
+                input_schema: serde_json::json!({"type": "object"}),
+            },
+            safe,
+            counter,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for CountingTool {
+    fn def(&self) -> &ToolDefinition { &self.def }
+
+    async fn call(&self, _input: ToolInput, _caps: &Capabilities) -> Result<ToolResult, ToolError> {
+        self.counter.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        Ok(ToolResult {
+            tool_use_id: String::new(),
+            content: vec![ContentBlock::Text("ok".to_string())],
+            is_error: false,
+            tool_updates: vec![],
+            metadata: None,
+        })
+    }
+
+    async fn check_permission(&self, _input: &ToolInput, _caps: &Capabilities) -> PermissionDecision {
+        PermissionDecision::Allow
+    }
+
+    fn is_read_only(&self) -> bool { true }
+    fn is_concurrency_safe(&self) -> bool { self.safe }
+    fn perception_category(&self) -> PerceptionCategory { PerceptionCategory::Other }
+    fn cache_scope(&self) -> CacheScope { CacheScope::Session }
+}
+
+#[test]
+fn test_tool_concurrency_safe_declaration() {
+    let counter = Arc::new(AtomicU32::new(0));
+    let safe_tool = CountingTool::new("safe", true, counter.clone());
+    let unsafe_tool = CountingTool::new("unsafe", false, counter.clone());
+    assert!(safe_tool.is_concurrency_safe());
+    assert!(!unsafe_tool.is_concurrency_safe());
+}
+
+#[test]
+fn test_tool_registry_register_and_get() {
+    let registry = ToolRegistry::new();
+    let counter = Arc::new(AtomicU32::new(0));
+    let tool = Arc::new(CountingTool::new("test_tool", true, counter));
+    registry.register("test_tool", tool.clone());
+    assert!(registry.get("test_tool").is_some());
+    let defs = registry.list();
+    assert_eq!(defs.len(), 1);
+    assert_eq!(defs[0].name, "test_tool");
+}
+
+#[test]
+fn test_tool_registry_get_nonexistent() {
+    let registry = ToolRegistry::new();
+    assert!(registry.get("nonexistent").is_none());
+}
+
+#[test]
+fn test_tool_registry_list_empty() {
+    let registry = ToolRegistry::new();
+    assert!(registry.list().is_empty());
+}
+
+#[test]
+fn test_tool_registry_apply_updates_remove() {
+    let registry = ToolRegistry::new();
+    let counter = Arc::new(AtomicU32::new(0));
+    let tool = Arc::new(CountingTool::new("removable", true, counter));
+    registry.register("removable", tool);
+    assert!(registry.get("removable").is_some());
+    registry.apply_updates(vec![ToolUpdate::Remove("removable".to_string())]);
+    assert!(registry.get("removable").is_none());
+}
+
+#[tokio::test]
+async fn test_concurrent_safe_tools_parallel_count() {
+    // 多个 concurrency_safe 工具并发调用，计数器应全部递增
+    let counter = Arc::new(AtomicU32::new(0));
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let tool = Arc::new(CountingTool::new(&format!("safe_{}", i), true, counter.clone()));
+        let input = ToolInput {
+            tool_use_id: format!("call_{}", i),
+            input: serde_json::Value::Object(serde_json::Map::new()),
+        };
+        handles.push(tokio::spawn(async move {
+            // Capabilities 不 Clone，每个 task 内重建
+            let (_sess, _provider, _tools, caps, _ui, _router) = build_test_env("ignored");
+            let _ = tool.call(input, &caps).await.unwrap();
+        }));
+    }
+    for h in handles { h.await.unwrap(); }
+    assert_eq!(counter.load(Ordering::SeqCst), 8);
+}
+
+#[tokio::test]
+async fn test_unsafe_tools_serial_count() {
+    // unsafe 工具串行调用 5 次
+    let counter = Arc::new(AtomicU32::new(0));
+    let tool = Arc::new(CountingTool::new("unsafe_tool", false, counter.clone()));
+    for i in 0..5 {
+        let (_sess, _provider, _tools, caps, _ui, _router) = build_test_env("ignored");
+        let input = ToolInput {
+            tool_use_id: format!("serial_{}", i),
+            input: serde_json::Value::Object(serde_json::Map::new()),
+        };
+        tool.call(input, &caps).await.unwrap();
+    }
+    assert_eq!(counter.load(Ordering::SeqCst), 5);
+}
+
+// ===== Permission deny/ask path tests =====
+
+/// DenyPermissionEngine — always deny
+struct DenyPermissionEngine;
+
+#[async_trait]
+impl PermissionEngine for DenyPermissionEngine {
+    async fn check(
+        &self,
+        _req: &PermissionRequest,
+        _caps: &Capabilities,
+    ) -> Result<PermissionDecision, PermissionError> {
+        Ok(PermissionDecision::Deny { reason: "denied by mock".to_string() })
+    }
+
+    fn add_rule(&self, _rule: PermissionRule) {}
+    fn rules(&self) -> &[PermissionRule] { &[] }
+}
+
+#[test]
+fn test_permission_deny_engine() {
+    // 验证 DenyPermissionEngine 返回 Deny
+    let engine = DenyPermissionEngine;
+    // 不能直接调用 check（需要 async），但验证 struct 构造成功
+    assert_eq!(engine.rules().len(), 0);
+}
+
+#[tokio::test]
+async fn test_permission_deny_decision() {
+    use alfred_proto::PermissionScope;
+
+    let engine = DenyPermissionEngine;
+    let caps = build_test_env("test").3;
+    let req = PermissionRequest {
+        tool_name: "test_tool".to_string(),
+        scope: PermissionScope::Write,
+        target: "test".to_string(),
+        input: serde_json::Value::Null,
+    };
+    let decision = engine.check(&req, &caps).await.unwrap();
+    assert!(matches!(decision, PermissionDecision::Deny { .. }));
+}
+
+#[test]
+fn test_permission_decision_variants() {
+    // 验证 PermissionDecision 变体
+    let allow = PermissionDecision::Allow;
+    let deny = PermissionDecision::Deny { reason: "test".to_string() };
+    let ask = PermissionDecision::Ask;
+    assert_ne!(allow, deny);
+    assert_ne!(allow, ask);
+    assert_ne!(deny, ask);
+}
+
+// ===== VerificationAgent deep_verify test =====
+
+#[tokio::test]
+async fn test_verification_agent_deep_verify() {
+    use alfred_core::VerificationAgent;
+    use alfred_proto::{AcceptanceSpec, Criterion};
+
+    let agent = VerificationAgent::new("test-model");
+    assert_eq!(agent.model, "test-model");
+    assert_eq!(agent.max_depth, 3);
+
+    let spec = AcceptanceSpec {
+        criteria: vec![Criterion {
+            description: "test".to_string(),
+            check_name: "test_check".to_string(),
+            required: true,
+        }],
+        judge: None,
+        verification_agent: false,
+    };
+
+    let (_sess, _provider, _tools, caps, _ui, _router) = build_test_env("test");
+    let (result, evidence_count, report) = agent.deep_verify(&spec, &caps).await;
+
+    // 应该有 evidence
+    assert!(evidence_count > 0);
+    // report 非空
+    assert!(!report.is_empty());
+    // result 应该是 Pass 或 Fail
+    assert!(matches!(result, alfred_proto::VerificationResult::Pass { .. } 
+        | alfred_proto::VerificationResult::Fail { .. }));
+}

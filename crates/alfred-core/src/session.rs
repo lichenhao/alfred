@@ -49,7 +49,7 @@ pub struct Session {
 }
 
 /// 目标规范
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GoalSpec {
     pub description: String,
     pub acceptance_criteria: Vec<String>,
@@ -87,6 +87,15 @@ impl Conversation {
     pub fn mark_task_anchor(&mut self, idx: usize) {
         self.task_anchors.insert(idx);
     }
+
+    /// 克隆字段（Conversation 非 Clone，用于跨 await）
+    pub fn clone_fields(&self) -> Conversation {
+        Conversation {
+            messages: self.messages.clone(),
+            boundary: self.boundary,
+            task_anchors: self.task_anchors.clone(),
+        }
+    }
 }
 
 impl Default for Conversation {
@@ -105,4 +114,87 @@ pub trait SessionHandle: Send + Sync {
     fn mode(&self) -> SessionMode;
     async fn set_mode(&self, mode: SessionMode);
     fn injection(&self) -> &crate::injection::InjectionChannels;
+}
+
+/// SerializableSession — Session 的可序列化中间类型
+/// 去除 InjectionChannels（含 mpsc::Receiver + CancellationToken，不可序列化）
+/// 用于 SessionStore 持久化
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SerializableSession {
+    pub id: String,
+    pub messages: Vec<Message>,
+    pub boundary: usize,
+    pub task_anchors: Vec<usize>,
+    pub config: SessionConfig,
+    pub usage: Usage,
+    pub permission_rules: Vec<alfred_proto::PermissionRule>,
+    pub active_tools: Vec<String>,
+    pub task_dag_id: Option<String>,
+    pub goal_ref: Option<GoalSpec>,
+    pub mode: SessionModeSnapshot,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl SerializableSession {
+    /// 从 Session 提取可序列化部分
+    pub fn from_session(sess: &Session) -> Self {
+        Self {
+            id: sess.id.as_str().to_string(),
+            messages: sess.conversation.messages.clone(),
+            boundary: sess.conversation.boundary,
+            task_anchors: sess.conversation.task_anchors.iter().copied().collect(),
+            config: sess.config.clone(),
+            usage: sess.usage.clone(),
+            permission_rules: sess.permission_rules.clone(),
+            active_tools: sess.active_tools.iter().cloned().collect(),
+            task_dag_id: sess.task_dag_id.as_ref().map(|d| d.as_str().to_string()),
+            goal_ref: sess.goal_ref.clone(),
+            mode: match &sess.mode {
+                SessionMode::Normal => SessionModeSnapshot::Normal,
+                SessionMode::Plan { .. } => SessionModeSnapshot::Plan,
+                SessionMode::Suspended(_) => SessionModeSnapshot::Suspended,
+            },
+            created_at: sess.created_at,
+            updated_at: sess.updated_at,
+        }
+    }
+
+    /// 恢复为 Session（创建新的 InjectionChannels）
+    pub fn to_session(&self) -> Session {
+        let (_, steer_rx) = tokio::sync::mpsc::channel(16);
+        let (_, follow_up_rx) = tokio::sync::mpsc::channel(16);
+        let (_, next_turn_rx) = tokio::sync::mpsc::channel(16);
+
+        Session {
+            id: SessionId(self.id.clone()),
+            conversation: Conversation {
+                messages: self.messages.clone(),
+                boundary: self.boundary,
+                task_anchors: self.task_anchors.iter().copied().collect(),
+            },
+            config: self.config.clone(),
+            usage: self.usage.clone(),
+            permission_rules: self.permission_rules.clone(),
+            active_tools: self.active_tools.iter().cloned().collect(),
+            task_dag_id: self.task_dag_id.as_ref().map(|s| DagId(s.clone())),
+            goal_ref: self.goal_ref.clone(),
+            mode: match self.mode {
+                SessionModeSnapshot::Normal => SessionMode::Normal,
+                SessionModeSnapshot::Plan => SessionMode::Normal,
+                SessionModeSnapshot::Suspended => SessionMode::Normal,
+            },
+            injection: crate::injection::InjectionChannels {
+                steer: steer_rx,
+                interrupt: tokio_util::sync::CancellationToken::new(),
+                follow_up: follow_up_rx,
+                next_turn: next_turn_rx,
+                mode: crate::injection::QueueMode::All,
+                steer_propagation: crate::injection::SteerPropagation::None,
+            },
+            boundary: self.boundary,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
 }

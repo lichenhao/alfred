@@ -5,7 +5,9 @@
 pub mod router;
 pub mod ui_sink;
 pub mod session_mgr;
+pub mod engine;
 
 pub use router::{create_router, AppState};
 pub use ui_sink::ServerUiSink;
 pub use session_mgr::SessionManager;
+pub use engine::EngineHandle;

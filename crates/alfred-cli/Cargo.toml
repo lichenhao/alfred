@@ -12,6 +12,7 @@ alfred-infra = { path = "../alfred-infra" }
 alfred-tools = { path = "../alfred-tools" }
 alfred-extensions = { path = "../alfred-extensions" }
 alfred-server = { path = "../alfred-server" }
+alfred-sdk = { path = "../alfred-sdk" }
 clap = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 serde = { workspace = true }
@@ -20,5 +21,9 @@ tracing = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 axum = { workspace = true }
+parking_lot = { workspace = true }
+async-trait = { workspace = true }
+tokio-stream = { workspace = true }
+tokio-util = { workspace = true }
 
 [dev-dependencies]

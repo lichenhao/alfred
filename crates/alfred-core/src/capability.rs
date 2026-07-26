@@ -70,6 +70,27 @@ impl Capabilities {
             cancel: CancellationToken::new(),
         }
     }
+
+    /// 克隆所有 Arc 字段重建 Capabilities（用于 tokio::spawn 跨线程）
+    /// Capabilities 本身非 Clone（含 dyn Arc），但所有字段都是 Arc，可共享。
+    pub fn clone_for_spawn(&self) -> Capabilities {
+        Capabilities {
+            fs: self.fs.clone(),
+            shell: self.shell.clone(),
+            exec_env: self.exec_env.clone(),
+            session: self.session.clone(),
+            permission: self.permission.clone(),
+            sandbox: self.sandbox.clone(),
+            memory: self.memory.clone(),
+            perception: self.perception.clone(),
+            verification: self.verification.clone(),
+            mcp: self.mcp.clone(),
+            hooks: self.hooks.clone(),
+            compactor: self.compactor.clone(),
+            config: self.config.clone(),
+            cancel: self.cancel.clone(),
+        }
+    }
 }
 
 /// ConfigSource trait — 配置访问接口

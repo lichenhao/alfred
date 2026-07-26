@@ -35,6 +35,8 @@ pub enum AgentEvent {
     InterruptProcessed { text: String },
     FollowUpStarted { text: String },
     ContinueResumed { interruption_point: String },
+    /// 上下文压缩完成（projection-style：boundary 前进）
+    ContextCompacted { new_boundary: u64 },
     Error {
         class: ErrorClass,
         message: String,

@@ -127,4 +127,9 @@ impl MaxIterationsGuard {
     pub fn current(&self) -> u32 {
         self.current.load(Ordering::Relaxed)
     }
+
+    /// 重置 current（用于 follow_up 启动新 run）
+    pub fn reset(&self) {
+        self.current.store(0, Ordering::Relaxed);
+    }
 }

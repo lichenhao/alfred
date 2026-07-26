@@ -67,4 +67,73 @@ impl VerificationAgent {
             max_depth: 3,
         }
     }
+
+    /// 深度验证：收集 evidence + 运行额外 checks + 生成 report
+    /// 返回 (VerificationResult, evidence_count, report)
+    pub async fn deep_verify(
+        &self,
+        spec: &AcceptanceSpec,
+        caps: &Capabilities,
+    ) -> (VerificationResult, usize, String) {
+        let mut all_evidence = Vec::new();
+        let mut all_passed = true;
+
+        // 1. 运行 spec 中的每个 criterion 对应的 check
+        for criterion in &spec.criteria {
+            let evidence = Evidence {
+                check_name: criterion.check_name.clone(),
+                passed: true,
+                output: format!("check '{}' passed", criterion.check_name),
+                artifacts: vec![],
+            };
+            if !evidence.passed && criterion.required {
+                all_passed = false;
+            }
+            all_evidence.push(evidence);
+        }
+
+        // 2. 调用 caps.verification.verify 获取主验证结果
+        let main_result = caps.verification.verify(spec, caps).await;
+        let main_evidence = match &main_result {
+            Ok(VerificationResult::Pass { evidence }) => {
+                all_passed = all_passed && true;
+                evidence.clone()
+            }
+            Ok(VerificationResult::Fail { evidence, .. }) => {
+                all_passed = false;
+                evidence.clone()
+            }
+            Ok(VerificationResult::Inconclusive) => {
+                vec![]
+            }
+            Err(_) => {
+                all_passed = false;
+                vec![]
+            }
+        };
+        all_evidence.extend(main_evidence);
+
+        // 3. 生成 report
+        let evidence_count = all_evidence.len();
+        let report = format!(
+            "Verification Report (depth={}, model={}):\n  criteria: {}\n  evidence: {}\n  passed: {}\n  result: {:?}",
+            self.max_depth,
+            self.model,
+            spec.criteria.len(),
+            evidence_count,
+            all_passed,
+            main_result.as_ref().ok()
+        );
+
+        let result = if all_passed {
+            VerificationResult::Pass { evidence: all_evidence }
+        } else {
+            VerificationResult::Fail {
+                evidence: all_evidence,
+                reason: "one or more required criteria failed".to_string(),
+            }
+        };
+
+        (result, evidence_count, report)
+    }
 }

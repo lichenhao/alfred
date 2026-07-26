@@ -9,23 +9,52 @@ use parking_lot::RwLock;
 use tokio::sync::mpsc;
 
 use alfred_proto::{AgentEvent, SessionId};
+use tokio_util::sync::CancellationToken;
 
-/// session 的 SSE 事件广播通道
+/// session 的 SSE 事件广播通道 + 注入控制
 pub struct SessionChannel {
     pub event_tx: mpsc::Sender<AgentEvent>,
     pub pending_respond: RwLock<Option<tokio::sync::oneshot::Sender<serde_json::Value>>>,
+    /// steer 注入通道（inter-turn 追加需求）
+    pub steer_tx: mpsc::Sender<String>,
+    /// interrupt 取消令牌（in-stream 中断）
+    pub interrupt_cancel: CancellationToken,
+    /// follow_up 注入通道（post-run 续跑）
+    pub follow_up_tx: mpsc::Sender<String>,
 }
 
 impl SessionChannel {
     pub fn new() -> (Self, mpsc::Receiver<AgentEvent>) {
         let (event_tx, event_rx) = mpsc::channel(256);
+        let (steer_tx, steer_rx) = mpsc::channel::<String>(16);
+        let (follow_up_tx, follow_up_rx) = mpsc::channel::<String>(16);
+        let (_next_turn_tx, next_turn_rx) = mpsc::channel::<String>(16);
         (
             Self {
                 event_tx,
                 pending_respond: RwLock::new(None),
+                steer_tx,
+                interrupt_cancel: CancellationToken::new(),
+                follow_up_tx,
             },
             event_rx,
         )
+    }
+
+    /// 构建 InjectionChannels（用于 AgentLoop）
+    /// receiver 端从 SessionChannel 的 sender 创建
+    pub fn build_injection(&self) -> alfred_core::injection::InjectionChannels {
+        let (_, steer_rx) = mpsc::channel(16);
+        let (_, follow_up_rx) = mpsc::channel(16);
+        let (_, next_turn_rx) = mpsc::channel(16);
+        alfred_core::injection::InjectionChannels {
+            steer: steer_rx,
+            interrupt: self.interrupt_cancel.clone(),
+            follow_up: follow_up_rx,
+            next_turn: next_turn_rx,
+            mode: alfred_core::injection::QueueMode::All,
+            steer_propagation: alfred_core::injection::SteerPropagation::None,
+        }
     }
 }
 

@@ -107,11 +107,11 @@ impl SessionStore for SqliteSessionStore {
 
         match result {
             Ok(data) => {
-                // 注意：Session 含非 Serialize 字段（InjectionChannels 等）
-                // 这里简化：只存储可序列化部分
-                Err(SessionError::Corrupted(
-                    "Session deserialization not yet implemented (requires SerializableSession)".to_string(),
-                ))
+                // 反序列化 SerializableSession → Session
+                let (serializable, _): (alfred_core::session::SerializableSession, usize) =
+                    bincode::serde::decode_from_slice(&data, bincode::config::standard())
+                        .map_err(|e| SessionError::Corrupted(e.to_string()))?;
+                Ok(serializable.to_session())
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {
                 Err(SessionError::NotFound(id.clone()))
@@ -138,11 +138,10 @@ impl SessionStore for SqliteSessionStore {
             })
             .unwrap_or_else(|| "Untitled".to_string());
 
-        // 序列化 session data（简化：用空 blob）
-        let data = bincode::serde::encode_to_vec(
-            &sess.id.as_str(),
-            bincode::config::standard(),
-        ).map_err(|e| SessionError::Corrupted(e.to_string()))?;
+        // 序列化 SerializableSession
+        let serializable = alfred_core::session::SerializableSession::from_session(sess);
+        let data = bincode::serde::encode_to_vec(&serializable, bincode::config::standard())
+            .map_err(|e| SessionError::Corrupted(e.to_string()))?;
 
         conn.execute(
             "INSERT OR REPLACE INTO sessions (id, data, title, created_at, updated_at, mode, message_count, total_tokens)

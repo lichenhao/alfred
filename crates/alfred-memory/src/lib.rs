@@ -1,4 +1,4 @@
-//! alfred-memory — 三通道记忆引擎（in-memory MVP）
+﻿//! alfred-memory — 三通道记忆引擎（in-memory MVP）
 //!
 //! Wave 2 B3 交付：内存 HashMap 实现，不依赖 rusqlite（Wave 3 才加持久化）。
 //!
@@ -20,7 +20,8 @@ use tracing::debug;
 use alfred_core::{DocSection, MemoryEngine, ProjectMemory};
 use alfred_proto::{
     CommittedPlan, DagId, ExportScope, KgQuery, KgResult, MemoryEntry, MemoryEntity, MemoryError,
-    MemoryId, MemoryRelation, ProposedPlan, RecallScope, ScoredEntity, TaskId, TaskNode, TaskStatus,
+    MemoryId, MemoryKind, MemoryRelation, ProposedPlan, RecallScope, ScoredEntity, TaskId, TaskNode, TaskStatus,
+    EntityKind,
 };
 
 // ═══════════════════════════════════════════════════════════════
@@ -533,6 +534,84 @@ impl MemoryEngine for InMemoryMemoryEngine {
         dot.push_str("}\n");
         Ok(dot)
     }
+
+    // ── 记忆蒸馏 ─────────────────────────────────────────────
+    // 从 forked agent 对话历史中提取关键记忆
+    async fn distill(
+        &self,
+        messages: &[alfred_proto::Message],
+        scope: &RecallScope,
+    ) -> Result<Vec<MemoryId>, MemoryError> {
+        let mut extracted_ids = Vec::new();
+        let session_id = alfred_proto::SessionId::new();
+
+        for msg in messages {
+            // 从 assistant 消息中提取关键决策和错误教训
+            if matches!(msg.role, alfred_proto::Role::Assistant) {
+                for block in &msg.content {
+                    if let alfred_proto::ContentBlock::Text(text) = block {
+                        // 启发式提取：
+                        // 1. 包含 "决定"/"decision"/"choose" → Decision
+                        // 2. 包含 "错误"/"error"/"fail"/"pitfall" → Pitfall
+                        // 3. 包含 "模式"/"pattern"/"approach" → Pattern
+                        let kind = if text.to_lowercase().contains("error")
+                            || text.to_lowercase().contains("fail")
+                            || text.to_lowercase().contains("错误")
+                            || text.to_lowercase().contains("失败")
+                        {
+                            MemoryKind::Pitfall
+                        } else if text.to_lowercase().contains("decision")
+                            || text.to_lowercase().contains("decide")
+                            || text.to_lowercase().contains("决定")
+                            || text.to_lowercase().contains("选择")
+                        {
+                            MemoryKind::Decision
+                        } else if text.to_lowercase().contains("pattern")
+                            || text.to_lowercase().contains("approach")
+                            || text.to_lowercase().contains("模式")
+                        {
+                            MemoryKind::Pattern
+                        } else {
+                            continue;
+                        };
+
+                        // 截取前 500 字符作为记忆内容
+                        let content = if text.len() > 500 {
+                            text[..500].to_string()
+                        } else {
+                            text.clone()
+                        };
+
+                        let id = MemoryId::new();
+                        let entry = MemoryEntry {
+                            id: id.clone(),
+                            kind,
+                            content,
+                            source_session: session_id.clone(),
+                            confidence: 0.7,
+                            created_at: chrono::Utc::now(),
+                        };
+                        self.store_auto(entry).await?;
+                        extracted_ids.push(id);
+                    }
+                }
+            }
+        }
+
+        // 同时 upsert 到 KG（作为 Decision/Pitfall 实体）
+        for id in &extracted_ids {
+            let entity = MemoryEntity {
+                id: id.as_str().to_string(),
+                kind: EntityKind::Decision,
+                content: format!("distilled-{}", id.as_str()),
+                metadata: serde_json::json!({}),
+            };
+            self.kg_upsert(entity, vec![]).await?;
+        }
+
+        let _ = scope;
+        Ok(extracted_ids)
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -583,7 +662,7 @@ fn parse_markdown_sections(body: &str, source: &str) -> Vec<DocSection> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfred_proto::{EntityKind, MemoryKind, PlanStep, RelationKind, SessionId};
+    use alfred_proto::{EntityKind, MemoryKind, PlanStep, RelationKind, SessionId, Role, ContentBlock, Message};
     use chrono::Utc;
 
     fn scope(min_score: f32, max_results: usize) -> RecallScope {
@@ -883,5 +962,96 @@ mod tests {
         assert!(pm.sections[1].content.contains("rule 1"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+
+    #[tokio::test]
+    async fn distill_extracts_pitfall_from_error_message() {
+        let eng = InMemoryMemoryEngine::new();
+        let messages = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text("run test".to_string())],
+                interrupted: false,
+                metadata: None,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text(
+                    "error: test failed because of missing import".to_string()
+                )],
+                interrupted: false,
+                metadata: None,
+            },
+        ];
+        let scope = scope(0.0, 10);
+        let ids = eng.distill(&messages, &scope).await.unwrap();
+        assert_eq!(ids.len(), 1);
+        // 验证存入了 auto_mem
+        let recalled = eng.recall_auto("error", &scope).await.unwrap();
+        assert!(!recalled.is_empty());
+    }
+
+    #[tokio::test]
+    async fn distill_extracts_decision_from_decision_message() {
+        let eng = InMemoryMemoryEngine::new();
+        let messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text(
+                    "We decided to use tokio for async runtime".to_string()
+                )],
+                interrupted: false,
+                metadata: None,
+            },
+        ];
+        let scope = scope(0.0, 10);
+        let ids = eng.distill(&messages, &scope).await.unwrap();
+        assert_eq!(ids.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn distill_extracts_pattern_from_pattern_message() {
+        let eng = InMemoryMemoryEngine::new();
+        let messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text(
+                    "The pattern we use is dependency injection".to_string()
+                )],
+                interrupted: false,
+                metadata: None,
+            },
+        ];
+        let scope = scope(0.0, 10);
+        let ids = eng.distill(&messages, &scope).await.unwrap();
+        assert_eq!(ids.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn distill_ignores_non_matching_messages() {
+        let eng = InMemoryMemoryEngine::new();
+        let messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text(
+                    "Hello world, this is a normal message".to_string()
+                )],
+                interrupted: false,
+                metadata: None,
+            },
+        ];
+        let scope = scope(0.0, 10);
+        let ids = eng.distill(&messages, &scope).await.unwrap();
+        assert_eq!(ids.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn distill_empty_messages() {
+        let eng = InMemoryMemoryEngine::new();
+        let scope = scope(0.0, 10);
+        let ids = eng.distill(&[], &scope).await.unwrap();
+        assert_eq!(ids.len(), 0);
     }
 }

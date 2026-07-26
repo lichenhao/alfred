@@ -1,5 +1,6 @@
 //! AnthropicProvider — Anthropic Messages API + SSE streaming
 
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -301,6 +302,8 @@ struct SseStream {
     buffer: String,
     cancel: tokio_util::sync::CancellationToken,
     usage_sink: Arc<dyn alfred_core::UsageSink>,
+    // 解析出的 chunks 队列（避免丢弃）
+    pending_chunks: VecDeque<StreamChunk>,
     // tool_use 累积
     current_tool_id: Option<String>,
     current_tool_name: Option<String>,
@@ -318,6 +321,7 @@ impl SseStream {
             buffer: String::new(),
             cancel,
             usage_sink,
+            pending_chunks: VecDeque::new(),
             current_tool_id: None,
             current_tool_name: None,
             current_tool_json: String::new(),
@@ -513,12 +517,18 @@ impl Stream for SseStream {
             ))));
         }
 
-        // 先尝试从 buffer 解析
+        // 先从 pending_chunks 取
+        if let Some(chunk) = self.pending_chunks.pop_front() {
+            return std::task::Poll::Ready(Some(Ok(chunk)));
+        }
+
+        // 尝试从 buffer 解析新 chunks
         let chunks = self.parse_events();
-        if let Some(first) = chunks.into_iter().next() {
-            // 剩余的 chunks 放回 buffer？不——parse_events 已消费了 buffer
-            // 简化：只返回第一个，其余丢弃（TODO: 用 VecDeque 缓存）
-            return std::task::Poll::Ready(Some(Ok(first)));
+        for chunk in chunks {
+            self.pending_chunks.push_back(chunk);
+        }
+        if let Some(chunk) = self.pending_chunks.pop_front() {
+            return std::task::Poll::Ready(Some(Ok(chunk)));
         }
 
         // 从底层 stream 读取更多数据
@@ -528,8 +538,11 @@ impl Stream for SseStream {
 
                 // 尝试解析新数据
                 let chunks = self.parse_events();
-                if let Some(first) = chunks.into_iter().next() {
-                    return std::task::Poll::Ready(Some(Ok(first)));
+                for chunk in chunks {
+                    self.pending_chunks.push_back(chunk);
+                }
+                if let Some(chunk) = self.pending_chunks.pop_front() {
+                    return std::task::Poll::Ready(Some(Ok(chunk)));
                 }
 
                 // 数据不完整，继续等待
@@ -545,8 +558,11 @@ impl Stream for SseStream {
                 // stream 结束，尝试解析剩余 buffer
                 if !self.buffer.is_empty() {
                     let chunks = self.parse_events();
-                    if let Some(first) = chunks.into_iter().next() {
-                        return std::task::Poll::Ready(Some(Ok(first)));
+                    for chunk in chunks {
+                        self.pending_chunks.push_back(chunk);
+                    }
+                    if let Some(chunk) = self.pending_chunks.pop_front() {
+                        return std::task::Poll::Ready(Some(Ok(chunk)));
                     }
                 }
                 std::task::Poll::Ready(None)

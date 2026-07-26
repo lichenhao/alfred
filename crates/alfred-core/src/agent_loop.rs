@@ -100,7 +100,7 @@ struct LoopEngine {
 
 impl LoopEngine {
     async fn run_loop(mut self) {
-        loop {
+        'outer: loop {
             self.iteration += 1;
 
             // ── [continue 1] INTER-TURN GAP ──
@@ -147,10 +147,40 @@ impl LoopEngine {
                     break;
                 }
             }
-        }
 
-        // ── [POST-RUN] FollowUp ──
-        // drain follow_up queue（简化：直接结束）
+            // ── [POST-RUN] FollowUp ──
+            // drain follow_up queue：如果有待处理 follow_up，启动新 run
+            loop {
+                let follow_up_msg = {
+                    let sess_guard = self.sess.read();
+                    sess_guard.injection.follow_up.try_recv().ok()
+                };
+                match follow_up_msg {
+                    Some(text) => {
+                        // 追加 user 消息，启动新 run
+                        {
+                            let mut sess_guard = self.sess.write();
+                            sess_guard.conversation.append(Message {
+                                role: Role::User,
+                                content: vec![ContentBlock::Text(text.clone())],
+                                interrupted: false,
+                                metadata: None,
+                            });
+                            sess_guard.updated_at = chrono::Utc::now();
+                        }
+                        let _ = self.event_tx.send(Ok(AgentEvent::FollowUpStarted {
+                            text,
+                        })).await;
+                        // 重置 per-run 计数器，进入新 run
+                        self.iteration = 0;
+                        self.fuse_max_iter.reset();
+                        // 继续外层 run loop
+                        continue 'outer;
+                    }
+                    None => break,
+                }
+            }
+        }
     }
 
     /// [continue 1] inter-turn gap: drain queues + apply tool_updates + compact check
@@ -161,13 +191,48 @@ impl LoopEngine {
             self.tools.apply_updates(updates);
         }
 
-        // compact check（如果 token 超过 budget 的 80%，触发 compact）
-        // NOTE: Compactor 由 caps.compactor 提供。NoopCompactor 返回 false。
-        // 实际 Compactor 实现需要 Conversation: Clone + Send 的完整支持。
-        // 当前保留接口位，等 Compactor 实现后启用。
-        // let conv_tokens = self.estimate_tokens();
-        // let token_budget = self.opts.max_tokens;
-        // if conv_tokens as u64 > (token_budget as u64 * 80 / 100) { ... }
+        // compact check
+        let budget = alfred_proto::TokenBudget {
+            context_window: self.opts.max_tokens,
+            max_output_tokens: self.opts.max_tokens,
+            effective_limit: self.opts.max_tokens,
+            task_budget_remaining: self.opts.max_tokens as i64,
+        };
+        let compactor = self.caps.compactor.clone();
+        let conv_clone = {
+            let sess_guard = self.sess.read();
+            sess_guard.conversation.clone_fields()
+        };
+        let should_compact = compactor
+            .should_compact(&conv_clone, &budget)
+            .await;
+        if should_compact {
+            // 取出 conversation，compact，写回（避免 RwLockWriteGuard 跨 await）
+            let mut conv_clone = {
+                let sess_guard = self.sess.read();
+                sess_guard.conversation.clone_fields()
+            };
+            match compactor.compact(&mut conv_clone, &self.caps).await {
+                Ok(_usage) => {
+                    let new_boundary = conv_clone.boundary as u64;
+                    {
+                        let mut sess_guard = self.sess.write();
+                        sess_guard.conversation.boundary = conv_clone.boundary;
+                    }
+                    let _ = self.emit(AgentEvent::ContextCompacted {
+                        new_boundary,
+                    });
+                }
+                Err(e) => {
+                    let _ = self.emit(AgentEvent::Error {
+                        class: ErrorClass::Irreversible,
+                        message: format!("compact failed: {:?}", e),
+                        context: serde_json::Value::Null,
+                    });
+                    return false;
+                }
+            }
+        }
 
         true
     }

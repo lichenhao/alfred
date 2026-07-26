@@ -43,6 +43,18 @@ pub trait MemoryEngine: Send + Sync {
     // 文档化反向输出
     async fn export_docs(&self, scope: &ExportScope) -> Result<Vec<DocSection>, MemoryError>;
     async fn export_dag(&self, dag_id: &DagId) -> Result<String, MemoryError>;
+
+    // 记忆蒸馏：从 forked agent 对话历史中提取关键记忆
+    // 提取关键决策、错误教训、产物引用，存入 KG
+    async fn distill(
+        &self,
+        messages: &[alfred_proto::Message],
+        scope: &RecallScope,
+    ) -> Result<Vec<MemoryId>, MemoryError> {
+        // 默认实现：无蒸馏
+        let _ = (messages, scope);
+        Ok(vec![])
+    }
 }
 
 /// 项目记忆（CLAUDE.md / .alfred/memory/ 等）
