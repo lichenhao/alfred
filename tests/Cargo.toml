@@ -49,3 +49,7 @@ path = "integration_tests.rs"
 [[test]]
 name = "server_ext"
 path = "server_ext_tests.rs"
+
+[[test]]
+name = "edge_cases"
+path = "edge_case_tests.rs"

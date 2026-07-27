@@ -113,7 +113,10 @@ impl PromptSection for EnvSection {
 /// 注册全部内置 section 到 PromptRegistry
 ///
 /// 顺序与 cc/metacodes 一致：INTRO → SYSTEM → DOING_TASKS → ACTIONS
-/// → USING_TOOLS → TONE → OUTPUT_EFFICIENCY → ENV
+/// → USING_TOOLS → TONE → OUTPUT_EFFICIENCY → ENV → MEMORY_CONTEXT
+///
+/// MEMORY_CONTEXT section 是动态占位：render 返回空字符串，
+/// 实际内容由 AgentLoop.build_system_prompt() 通过 section_overrides 注入。
 pub fn register_default_sections(registry: &crate::prompt::PromptRegistry) {
     registry.register(Box::new(IntroSection));
     registry.register(Box::new(SystemSection));
@@ -123,6 +126,20 @@ pub fn register_default_sections(registry: &crate::prompt::PromptRegistry) {
     registry.register(Box::new(ToneSection));
     registry.register(Box::new(OutputEfficiencySection));
     registry.register(Box::new(EnvSection));
+    registry.register(Box::new(MemoryContextSection));
+}
+
+/// MEMORY_CONTEXT section — 动态占位，内容由 AgentLoop 通过 override 注入
+///
+/// AgentLoop.build_system_prompt() 会将 load_project_memory + kg_scoped_recall
+/// + task_frontier 的结果拼装为 memory_ctx 字符串，通过 PromptConfig.section_overrides
+/// 注入到此 section。若无 override，render 返回空字符串（不产出内容）。
+pub struct MemoryContextSection;
+impl PromptSection for MemoryContextSection {
+    fn name(&self) -> &str { "memory_context" }
+    fn cache_scope(&self) -> CacheScope { CacheScope::None }
+    fn render(&self, _ctx: &PromptCtx) -> String { String::new() }
+    fn is_dynamic(&self) -> bool { true }
 }
 
 #[cfg(test)]

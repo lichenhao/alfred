@@ -527,7 +527,7 @@ impl IntegrationBuilder {
 }
 
 /// 注册全部内置工具
-fn register_all_tools(registry: &ToolRegistry) {
+pub fn register_all_tools(registry: &ToolRegistry) {
     use alfred_tools::*;
     registry.register("Read", Arc::new(ReadTool::new()));
     registry.register("Write", Arc::new(WriteTool::new()));

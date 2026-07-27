@@ -132,10 +132,11 @@ fn eval_prompt_completeness_8_sections() {
     let prompts = build_prompts();
     let names = prompts.section_names();
 
-    // 8 section 全部注册
+    // 9 section 全部注册（7 静态 + env + memory_context）
     let expected = [
         "intro", "system", "doing_tasks", "actions",
         "using_tools", "tone", "output_efficiency", "env",
+        "memory_context",
     ];
     for name in &expected {
         assert!(
@@ -155,8 +156,11 @@ fn eval_prompt_completeness_render_nonempty() {
     let rendered = render_prompts(&prompts, &session, &caps);
 
     assert!(!rendered.is_empty(), "rendered prompt must be non-empty");
-    // 每个 section 都应产出内容
+    // 每个非空 section 都应产出内容（memory_context 无 override 时为空，被跳过）
     for section_name in prompts.section_names() {
+        if section_name == "memory_context" {
+            continue; // memory_context 无 override 时为空，不产出 boundary
+        }
         assert!(
             rendered.contains(section_name.as_str()),
             "section '{}' boundary not in rendered output",

@@ -356,13 +356,14 @@ async fn integration_multi_turn_memory_recall() {
     // 验证工具已注册（LLM 知道有哪些工具可用）
     assert!(requests[0].tool_count > 0, "tools must be registered in request");
 
-    // 如果 MemoryRecall 事件被产出，说明 kg_scoped_recall 返回了结果
-    // 注意：当前 memory_context section 未注册到 PromptRegistry，
-    // 所以 recalled 内容不会出现在 system_prompt 中（已知设计缺口）
+    // 验证 MemoryRecall 事件被产出 + system_prompt 包含召回的记忆
+    // （memory_context section 现在已注册，override 会生效）
     let has_recall = seq.contains(&"MemoryRecall");
     if has_recall {
-        // MemoryRecall 事件被产出，说明记忆召回路径工作正常
-        println!("[memory_recall] MemoryRecall event emitted — recall path works");
+        assert!(
+            requests[0].system_prompt.contains("tree-sitter"),
+            "system prompt should contain recalled memory (memory_context section)"
+        );
     }
 
     println!("[memory_recall] events={} llm_calls={} recall_emitted={}", events.len(), requests.len(), has_recall);

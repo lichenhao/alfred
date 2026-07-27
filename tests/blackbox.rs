@@ -31,8 +31,8 @@ fn blackbox_prompt_all_sections_registered() {
     let prompts = build_test_prompts();
     let names = prompts.section_names();
 
-    // 7 静态 + 1 动态 = 8 section
-    assert!(names.len() >= 8, "expected >=8 sections, got {}", names.len());
+    // 7 静态 + 1 动态 + 1 memory_context = 9 section
+    assert!(names.len() >= 9, "expected >=9 sections, got {}", names.len());
 
     // 验证关键 section 名存在
     assert!(names.iter().any(|n| n.contains("intro")), "intro section missing: {:?}", names);
