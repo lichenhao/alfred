@@ -60,6 +60,7 @@ pub struct Alfred {
     pub tools: Arc<ToolRegistry>,
     pub catalog: Arc<ModelCatalog>,
     pub prompts: Arc<PromptRegistry>,
+    pub provider: Option<Arc<dyn alfred_core::Provider>>,
     pub config: AlfredConfig,
 }
 
@@ -140,9 +141,15 @@ impl AlfredBuilder {
         self
     }
 
-    /// 使用 Anthropic provider
+    /// 使用 Anthropic provider（API key 通过 LoopOptions.credential 注入）
     pub fn with_anthropic(mut self, _api_key: &str) -> Self {
         self.provider = Some(Arc::new(alfred_infra::AnthropicProvider::new()));
+        self
+    }
+
+    /// 使用自定义 provider
+    pub fn with_provider(mut self, provider: Arc<dyn alfred_core::Provider>) -> Self {
+        self.provider = Some(provider);
         self
     }
 
@@ -314,6 +321,7 @@ impl AlfredBuilder {
             tools,
             catalog,
             prompts,
+            provider: self.provider,
             config: self.config,
         })
     }

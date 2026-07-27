@@ -15,6 +15,9 @@ alfred-verification = { path = "../crates/alfred-verification" }
 alfred-infra = { path = "../crates/alfred-infra" }
 alfred-tools = { path = "../crates/alfred-tools" }
 alfred-swarm = { path = "../crates/alfred-swarm" }
+alfred-server = { path = "../crates/alfred-server" }
+alfred-extensions = { path = "../crates/alfred-extensions" }
+alfred-cli = { path = "../crates/alfred-cli" }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
@@ -23,6 +26,10 @@ tempfile = "3"
 parking_lot = { workspace = true }
 tokio-util = { workspace = true }
 tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tower = "0.5"
+dashmap = { workspace = true }
+axum = { workspace = true }
 
 [lib]
 path = "harness.rs"
@@ -34,3 +41,11 @@ path = "blackbox.rs"
 [[test]]
 name = "evals"
 path = "evals.rs"
+
+[[test]]
+name = "integration"
+path = "integration_tests.rs"
+
+[[test]]
+name = "server_ext"
+path = "server_ext_tests.rs"

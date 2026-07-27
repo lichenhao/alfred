@@ -27,24 +27,31 @@ dependencies = [
 name = "alfred-blackbox"
 version = "0.1.0"
 dependencies = [
+ "alfred-cli",
  "alfred-core",
+ "alfred-extensions",
  "alfred-infra",
  "alfred-memory",
  "alfred-perception",
  "alfred-permission",
  "alfred-proto",
  "alfred-sandbox",
+ "alfred-server",
  "alfred-swarm",
  "alfred-tools",
  "alfred-verification",
  "async-trait",
+ "axum",
  "chrono",
+ "dashmap",
  "futures",
  "parking_lot",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-stream",
  "tokio-util",
+ "tower",
 ]
 
 [[package]]

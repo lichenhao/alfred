@@ -451,7 +451,7 @@ impl LoopEngine {
             temperature: self.opts.temperature,
             tool_choice: self.opts.tool_choice.clone(),
             cache_control: vec![],
-            credential: alfred_proto::Credential::None,
+            credential: self.opts.credential.clone(),
             thinking: resolved.thinking,
         };
 
@@ -1181,6 +1181,8 @@ pub struct LoopOptions {
     pub max_same_tool_error: u32,
     pub max_continuations: u32,
     pub subagent_depth: u32,
+    /// LLM 凭证（per-run，注入到 ProviderRequest）
+    pub credential: alfred_proto::Credential,
 }
 
 impl Default for LoopOptions {
@@ -1202,6 +1204,7 @@ impl Default for LoopOptions {
             max_same_tool_error: 3,
             max_continuations: 3,
             subagent_depth: 0,
+            credential: alfred_proto::Credential::None,
         }
     }
 }

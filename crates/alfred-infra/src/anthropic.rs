@@ -36,6 +36,13 @@ impl AnthropicProvider {
         }
     }
 
+    /// 从环境变量 ANTHROPIC_API_KEY 构造（生产用）
+    pub fn from_env() -> Option<Self> {
+        std::env::var("ANTHROPIC_API_KEY")
+            .ok()
+            .map(|_| Self::new())
+    }
+
     pub fn with_base_url(base_url: &str) -> Self {
         Self {
             client: reqwest::Client::builder()

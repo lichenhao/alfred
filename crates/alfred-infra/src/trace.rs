@@ -130,6 +130,39 @@ impl SqliteEventLog {
         Ok(rows)
     }
 
+    /// 查询所有事件（按 seq 排序，跨 trace）
+    pub fn load_all(&self) -> Result<Vec<TraceEvent>, String> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT trace_id, span_id, parent_span_id, source, crate, event_type, payload, seq
+                 FROM events ORDER BY id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let rows: Vec<TraceEvent> = stmt
+            .query_map([], |row| {
+                let payload_str: String = row.get(6)?;
+                let payload: serde_json::Value =
+                    serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null);
+                Ok(TraceEvent {
+                    trace_id: row.get(0)?,
+                    span_id: row.get(1)?,
+                    parent_span_id: row.get(2)?,
+                    source: row.get(3)?,
+                    crate_name: row.get(4)?,
+                    event_type: row.get(5)?,
+                    payload,
+                    seq: row.get(7)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        Ok(rows)
+    }
+
     /// 保存快照
     pub fn save_snapshot(&self, trace_id: &str, crate_name: &str, state_json: &str) -> Result<(), String> {
         let conn = self.conn.lock();
