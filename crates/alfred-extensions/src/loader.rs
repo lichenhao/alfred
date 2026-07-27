@@ -119,6 +119,8 @@ pub enum PluginLoadError {
 pub struct PluginLoader {
     plugins: Arc<RwLock<Vec<LoadedPlugin>>>,
     watch_handles: Arc<RwLock<Vec<PathBuf>>>,
+    /// 活跃的 watcher 实例（防止被 drop）
+    watchers: Arc<RwLock<Vec<Box<dyn std::any::Any + Send + Sync>>>>,
 }
 
 impl PluginLoader {
@@ -126,6 +128,7 @@ impl PluginLoader {
         Self {
             plugins: Arc::new(RwLock::new(Vec::new())),
             watch_handles: Arc::new(RwLock::new(Vec::new())),
+            watchers: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
@@ -217,7 +220,7 @@ impl PluginLoader {
                         }
                     }
                     EventKind::Remove(_) => {
-                        // 简化：全量重扫
+                        // TODO(简化): 见 issues/P-10（全量重扫，可优化为增量）
                         let mut plugins = plugins.write();
                         plugins.retain(|p| p.root_path.exists());
                     }
@@ -229,9 +232,8 @@ impl PluginLoader {
         watcher.watch(plugins_dir, RecursiveMode::Recursive)
             .map_err(|e| PluginLoadError::IoError(e.to_string()))?;
 
-        // 保存 watcher（简化：泄漏 watcher 以保持运行）
-        // 实际实现应保存到 watch_handles
-        std::mem::forget(watcher);
+        // 保存 watcher 到结构体（防止被 drop 导致停止监听）
+        self.watchers.write().push(Box::new(watcher));
 
         self.watch_handles.write().push(plugins_dir.to_path_buf());
         Ok(())

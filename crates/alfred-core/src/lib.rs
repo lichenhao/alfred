@@ -27,6 +27,7 @@ pub mod event;
 pub mod error;
 pub mod injection;
 pub mod fuse;
+pub mod trace;
 
 // Re-export proto types for convenience
 pub use alfred_proto::*;
@@ -51,6 +52,7 @@ pub use shell::{Shell, ShellKind, ShellOpts, ShellOutput, ShellError};
 pub use tool::{Tool, ToolRegistry, ToolUpdate};
 pub use ui::{UiSink, UiTimeouts};
 pub use verification::{VerificationEngine, AcceptanceCheck, CheckResult, VerificationAgent, NoopVerificationEngine};
-pub use error::UsageSink;
+pub use error::{UsageSink, NoopUsageSink};
 pub use fuse::{SameToolErrorTracker, ZeroGainTracker, CostBudgetGuard, MaxIterationsGuard};
-pub use prompt::{PromptRegistry, PromptSection, PromptConfig, PromptCtx};
+pub use prompt::{PromptRegistry, PromptSection, PromptConfig, PromptCtx, sections::register_default_sections};
+pub use trace::{EventSink, NoopEventSink, TraceEvent, SpanContext, EventSource};

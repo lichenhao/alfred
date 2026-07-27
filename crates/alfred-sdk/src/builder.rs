@@ -295,11 +295,17 @@ impl AlfredBuilder {
             compactor: Arc::new(NoopCompactor),
             config: caps.config,
             cancel: CancellationToken::new(),
+            event_sink: caps.event_sink,
         };
 
         let tools = self.tools.unwrap_or_else(|| Arc::new(ToolRegistry::new()));
         let catalog = self.catalog.unwrap_or_else(|| Arc::new(ModelCatalog::new()));
-        let prompts = self.prompts.unwrap_or_else(|| Arc::new(PromptRegistry::new()));
+        let prompts = self.prompts.unwrap_or_else(|| {
+            // 注册内置默认 section（INTRO/ROLE/ACTIONS/OUTPUT_EFFICIENCY/ENV）
+            let reg = PromptRegistry::new();
+            alfred_core::register_default_sections(&reg);
+            Arc::new(reg)
+        });
 
         info!("Alfred engine built: model={}", self.config.model);
 

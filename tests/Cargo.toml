@@ -1,0 +1,36 @@
+[package]
+name = "alfred-blackbox"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+alfred-core = { path = "../crates/alfred-core" }
+alfred-proto = { path = "../crates/alfred-proto" }
+alfred-memory = { path = "../crates/alfred-memory" }
+alfred-perception = { path = "../crates/alfred-perception" }
+alfred-permission = { path = "../crates/alfred-permission" }
+alfred-sandbox = { path = "../crates/alfred-sandbox" }
+alfred-verification = { path = "../crates/alfred-verification" }
+alfred-infra = { path = "../crates/alfred-infra" }
+alfred-tools = { path = "../crates/alfred-tools" }
+alfred-swarm = { path = "../crates/alfred-swarm" }
+async-trait = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+tempfile = "3"
+parking_lot = { workspace = true }
+tokio-util = { workspace = true }
+tokio = { workspace = true }
+
+[lib]
+path = "harness.rs"
+
+[[test]]
+name = "blackbox"
+path = "blackbox.rs"
+
+[[test]]
+name = "evals"
+path = "evals.rs"

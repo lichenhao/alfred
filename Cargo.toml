@@ -16,6 +16,7 @@ members = [
     "crates/alfred-server",
     "crates/alfred-cli",
     "crates/alfred-sdk",
+    "tests",
 ]
 exclude = ["spikes"]
 
@@ -59,3 +60,5 @@ ratatui = "0.28"
 rusqlite = { version = "0.31", features = ["bundled"] }
 bumpalo = "3"
 futures = "0.3"
+tree-sitter = "0.25"
+tree-sitter-rust = "0.23"

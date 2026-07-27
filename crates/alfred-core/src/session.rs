@@ -132,6 +132,8 @@ pub struct SerializableSession {
     pub task_dag_id: Option<String>,
     pub goal_ref: Option<GoalSpec>,
     pub mode: SessionModeSnapshot,
+    /// 挂起信息（mode=Suspended 时填充）
+    pub suspend_info: Option<SuspendInfo>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -154,6 +156,10 @@ impl SerializableSession {
                 SessionMode::Normal => SessionModeSnapshot::Normal,
                 SessionMode::Plan { .. } => SessionModeSnapshot::Plan,
                 SessionMode::Suspended(_) => SessionModeSnapshot::Suspended,
+            },
+            suspend_info: match &sess.mode {
+                SessionMode::Suspended(info) => Some(info.clone()),
+                _ => None,
             },
             created_at: sess.created_at,
             updated_at: sess.updated_at,
@@ -181,8 +187,24 @@ impl SerializableSession {
             goal_ref: self.goal_ref.clone(),
             mode: match self.mode {
                 SessionModeSnapshot::Normal => SessionMode::Normal,
-                SessionModeSnapshot::Plan => SessionMode::Normal,
-                SessionModeSnapshot::Suspended => SessionMode::Normal,
+                SessionModeSnapshot::Plan => SessionMode::Plan {
+                    prev_mode: Box::new(SessionMode::Normal),
+                },
+                SessionModeSnapshot::Suspended => {
+                    // 恢复 Suspended 模式，使用持久化的 SuspendInfo
+                    // 若无 SuspendInfo，构造一个最小的占位
+                    let info = self.suspend_info.clone().unwrap_or(SuspendInfo {
+                        session_id: SessionId(self.id.clone()),
+                        turn: 0,
+                        pending_request: None,
+                        partial_state: alfred_proto::PartialState {
+                            yielded_count: 0,
+                            buffered_text: None,
+                        },
+                        timestamp: chrono::Utc::now(),
+                    });
+                    SessionMode::Suspended(info)
+                }
             },
             injection: crate::injection::InjectionChannels {
                 steer: steer_rx,
@@ -196,5 +218,97 @@ impl SerializableSession {
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_session(mode: SessionMode) -> Session {
+        let (_, steer_rx) = tokio::sync::mpsc::channel(16);
+        let (_, follow_up_rx) = tokio::sync::mpsc::channel(16);
+        let (_, next_turn_rx) = tokio::sync::mpsc::channel(16);
+        Session {
+            id: SessionId::new(),
+            conversation: Conversation::new(),
+            config: SessionConfig {
+                model: None,
+                fallback_model: None,
+                thinking_level: None,
+                max_iterations: 50,
+                max_continuations: 5,
+                cost_budget_usd: None,
+                acceptance_spec: None,
+            },
+            usage: Usage::zero(),
+            permission_rules: vec![],
+            active_tools: std::collections::HashSet::new(),
+            task_dag_id: None,
+            goal_ref: None,
+            mode,
+            injection: crate::injection::InjectionChannels {
+                steer: steer_rx,
+                interrupt: tokio_util::sync::CancellationToken::new(),
+                follow_up: follow_up_rx,
+                next_turn: next_turn_rx,
+                mode: crate::injection::QueueMode::All,
+                steer_propagation: crate::injection::SteerPropagation::None,
+            },
+            boundary: 0,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn test_serializable_plan_mode_preserved() {
+        let sess = make_test_session(SessionMode::Plan {
+            prev_mode: Box::new(SessionMode::Normal),
+        });
+        let serialized = SerializableSession::from_session(&sess);
+        assert_eq!(serialized.mode, SessionModeSnapshot::Plan);
+
+        let restored = serialized.to_session();
+        assert!(
+            matches!(restored.mode, SessionMode::Plan { .. }),
+            "Plan mode should be preserved through serialization"
+        );
+    }
+
+    #[test]
+    fn test_serializable_suspended_mode_preserved() {
+        let info = SuspendInfo {
+            session_id: SessionId::new(),
+            turn: 5,
+            pending_request: None,
+            partial_state: alfred_proto::PartialState {
+                yielded_count: 3,
+                buffered_text: Some("partial".to_string()),
+            },
+            timestamp: chrono::Utc::now(),
+        };
+        let sess = make_test_session(SessionMode::Suspended(info.clone()));
+        let serialized = SerializableSession::from_session(&sess);
+        assert_eq!(serialized.mode, SessionModeSnapshot::Suspended);
+        assert_eq!(serialized.suspend_info, Some(info.clone()));
+
+        let restored = serialized.to_session();
+        match restored.mode {
+            SessionMode::Suspended(restored_info) => {
+                assert_eq!(restored_info.turn, 5);
+                assert_eq!(restored_info.partial_state.yielded_count, 3);
+            }
+            _ => panic!("Suspended mode should be preserved through serialization"),
+        }
+    }
+
+    #[test]
+    fn test_serializable_normal_mode_preserved() {
+        let sess = make_test_session(SessionMode::Normal);
+        let serialized = SerializableSession::from_session(&sess);
+        assert_eq!(serialized.mode, SessionModeSnapshot::Normal);
+        let restored = serialized.to_session();
+        assert!(matches!(restored.mode, SessionMode::Normal));
     }
 }

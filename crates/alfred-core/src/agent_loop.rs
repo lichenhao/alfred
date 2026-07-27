@@ -14,21 +14,22 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use alfred_proto::{
-    AcceptanceSpec, AgentEvent, ContentBlock, DagId, ErrorClass, ErrorKind, Message,
-    ProviderMessage, ProviderRequest, Role, StreamChunk, StopReason, TaskCategory, ThinkingLevel,
-    ToolChoice, ToolDefinition, Usage,
+    AcceptanceSpec, AgentEvent, ContentBlock, DagId, ErrorClass, ErrorKind, EventEnvelope,
+    Message, ProviderMessage, ProviderRequest, Role, StreamChunk, StopReason, TaskCategory,
+    ThinkingLevel, ToolChoice, ToolDefinition, Usage,
 };
 
 use crate::capability::Capabilities;
 use crate::fuse::{CostBudgetGuard, MaxIterationsGuard, SameToolErrorTracker, ZeroGainTracker};
 use crate::model::{ModelRouter, ResolveOpts};
 use crate::permission::PermissionEngine;
-use crate::prompt::PromptRegistry;
+use crate::prompt::{PromptCtx, PromptRegistry};
 use crate::provider::Provider;
 use crate::session::{Conversation, Session};
 use crate::tool::ToolRegistry;
 use alfred_proto::ProviderContent;
 use crate::ui::UiSink;
+use crate::memory as alfred_core_memory;
 
 /// Agent 事件流
 pub type AgentStream =
@@ -48,8 +49,24 @@ impl AgentLoop {
         router: Arc<ModelRouter>,
         opts: LoopOptions,
     ) -> AgentStream {
+        Self::run_with_prompts(sess, provider, tools, caps, ui, router, opts, Arc::new(PromptRegistry::new()))
+    }
+
+    /// 带 PromptRegistry 的 run（system_prompt 唯一权威入口）
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_prompts(
+        sess: Arc<RwLock<Session>>,
+        provider: Arc<dyn Provider>,
+        tools: Arc<ToolRegistry>,
+        caps: Capabilities,
+        ui: Arc<dyn UiSink>,
+        router: Arc<ModelRouter>,
+        opts: LoopOptions,
+        prompts: Arc<PromptRegistry>,
+    ) -> AgentStream {
         let (tx, rx) = mpsc::channel::<Result<AgentEvent, ErrorKind>>(128);
 
+        let trace_id = uuid::Uuid::new_v4().to_string();
         let engine = LoopEngine {
             sess,
             provider,
@@ -59,6 +76,10 @@ impl AgentLoop {
             router,
             opts: opts.clone(),
             event_tx: tx,
+            prompts,
+            trace_id,
+            event_id: std::sync::atomic::AtomicU64::new(0),
+            turn_index: std::sync::atomic::AtomicU32::new(0),
             fuse_same_tool: SameToolErrorTracker::new(opts.max_same_tool_error),
             fuse_zero_gain: ZeroGainTracker::new(3),
             fuse_cost: CostBudgetGuard::new(opts.cost_budget_usd.unwrap_or(f64::MAX)),
@@ -86,6 +107,14 @@ struct LoopEngine {
     router: Arc<ModelRouter>,
     opts: LoopOptions,
     event_tx: mpsc::Sender<Result<AgentEvent, ErrorKind>>,
+    /// system prompt 唯一权威来源
+    prompts: Arc<PromptRegistry>,
+    /// run 级 trace id
+    trace_id: String,
+    /// 事件 id 生成器
+    event_id: std::sync::atomic::AtomicU64,
+    /// turn 序号
+    turn_index: std::sync::atomic::AtomicU32,
     // 熔断器
     fuse_same_tool: SameToolErrorTracker,
     fuse_zero_gain: ZeroGainTracker,
@@ -100,42 +129,50 @@ struct LoopEngine {
 
 impl LoopEngine {
     async fn run_loop(mut self) {
+        tracing::info!(trace_id = %self.trace_id, "agent loop started");
+        self.trace_event("LoopStarted", crate::trace::EventSource::AgentLoop,
+            serde_json::json!({"trace_id": self.trace_id}));
         'outer: loop {
             self.iteration += 1;
+            self.turn_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
             // ── [continue 1] INTER-TURN GAP ──
             if !self.inter_turn_gap().await {
+                tracing::info!(trace_id = %self.trace_id, "inter_turn_gap requested stop");
                 break;
             }
 
             // 熔断检查
             if self.check_fuses().await {
+                tracing::warn!(trace_id = %self.trace_id, "fuse triggered, stopping loop");
                 break;
             }
 
             // build_request + provider.stream
             let stream_result = self.build_and_stream().await;
 
-            match stream_result {
+            let stop_action = match stream_result {
                 StreamOutcome::Completed { stop_reason } => {
                     match self.handle_stop(stop_reason).await {
-                        StopAction::Done => break,
-                        StopAction::Continue => continue,
+                        StopAction::Done => StopAction::Done,
+                        StopAction::Continue => StopAction::Continue,
                         StopAction::ToolDispatch => {
                             // [continue 6] tool-dispatch
                             if !self.dispatch_tools().await {
                                 break;
                             }
-                            continue;
+                            StopAction::Continue
                         }
                     }
                 }
                 StreamOutcome::Interrupted => {
                     // interrupt → 回到 [continue 1]
+                    let text = self.drain_interrupt_text();
                     let _ = self.emit(AgentEvent::InterruptProcessed {
-                        text: String::new(),
+                        text: text.clone(),
                     });
-                    continue;
+                    tracing::info!(trace_id = %self.trace_id, text = %text, "interrupt processed");
+                    StopAction::Continue
                 }
                 StreamOutcome::Error(e) => {
                     // [continue 7] error-recovery
@@ -144,43 +181,53 @@ impl LoopEngine {
                         message: format!("{e:?}"),
                         context: serde_json::Value::Null,
                     });
+                    tracing::error!(trace_id = %self.trace_id, error = ?e, "stream error");
                     break;
                 }
-            }
+            };
 
-            // ── [POST-RUN] FollowUp ──
-            // drain follow_up queue：如果有待处理 follow_up，启动新 run
-            loop {
-                let follow_up_msg = {
-                    let sess_guard = self.sess.read();
-                    sess_guard.injection.follow_up.try_recv().ok()
-                };
-                match follow_up_msg {
-                    Some(text) => {
-                        // 追加 user 消息，启动新 run
-                        {
-                            let mut sess_guard = self.sess.write();
-                            sess_guard.conversation.append(Message {
-                                role: Role::User,
-                                content: vec![ContentBlock::Text(text.clone())],
-                                interrupted: false,
-                                metadata: None,
+            // Done → 进入 follow_up drain（不再 break，fall-through 到 drain）
+            if matches!(stop_action, StopAction::Done) {
+                // ── [POST-RUN] FollowUp ──
+                // drain follow_up queue：如果有待处理 follow_up，启动新 run
+                loop {
+                    let follow_up_msg = {
+                        let mut sess_guard = self.sess.write();
+                        sess_guard.injection.follow_up.try_recv().ok()
+                    };
+                    match follow_up_msg {
+                        Some(text) => {
+                            // 追加 user 消息，启动新 run
+                            {
+                                let mut sess_guard = self.sess.write();
+                                sess_guard.conversation.append(Message {
+                                    role: Role::User,
+                                    content: vec![ContentBlock::Text(text.clone())],
+                                    interrupted: false,
+                                    metadata: None,
+                                });
+                                sess_guard.updated_at = chrono::Utc::now();
+                            }
+                            let _ = self.emit(AgentEvent::FollowUpStarted {
+                                text: text.clone(),
                             });
-                            sess_guard.updated_at = chrono::Utc::now();
+                            tracing::info!(trace_id = %self.trace_id, text = %text, "follow_up started");
+                            // 重置 per-run 计数器，进入新 run
+                            self.iteration = 0;
+                            self.fuse_max_iter.reset();
+                            self.fuse_zero_gain.reset();
+                            // 继续外层 run loop
+                            continue 'outer;
                         }
-                        let _ = self.event_tx.send(Ok(AgentEvent::FollowUpStarted {
-                            text,
-                        })).await;
-                        // 重置 per-run 计数器，进入新 run
-                        self.iteration = 0;
-                        self.fuse_max_iter.reset();
-                        // 继续外层 run loop
-                        continue 'outer;
+                        None => {
+                            tracing::info!(trace_id = %self.trace_id, "loop done (no follow_up)");
+                            break 'outer;
+                        }
                     }
-                    None => break,
                 }
             }
         }
+        tracing::info!(trace_id = %self.trace_id, "agent loop exited");
     }
 
     /// [continue 1] inter-turn gap: drain queues + apply tool_updates + compact check
@@ -190,6 +237,12 @@ impl LoopEngine {
             let updates: Vec<_> = self.pending_tool_updates.drain(..).collect();
             self.tools.apply_updates(updates);
         }
+
+        // drain steer queue：inter-turn 追加需求
+        self.drain_steer_queue().await;
+
+        // drain next_turn queue：post-tool 下一轮提示
+        self.drain_next_turn_queue().await;
 
         // compact check
         let budget = alfred_proto::TokenBudget {
@@ -237,13 +290,127 @@ impl LoopEngine {
         true
     }
 
+    /// drain steer 队列：合并所有 pending steer 文本为单条 user 消息
+    async fn drain_steer_queue(&mut self) {
+        let mut steer_texts: Vec<String> = Vec::new();
+        loop {
+            let next = {
+                let mut sess_guard = self.sess.write();
+                sess_guard.injection.steer.try_recv().ok()
+            };
+            match next {
+                Some(req) => {
+                    tracing::debug!(trace_id = %self.trace_id, "steer drained");
+                    steer_texts.push(req.text);
+                }
+                None => break,
+            }
+        }
+        if !steer_texts.is_empty() {
+            let merged = steer_texts.join("\n");
+            {
+                let mut sess_guard = self.sess.write();
+                sess_guard.conversation.append(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text(merged.clone())],
+                    interrupted: false,
+                    metadata: None,
+                });
+                sess_guard.updated_at = chrono::Utc::now();
+            }
+            let _ = self.emit(AgentEvent::SteerInjected { text: merged });
+        }
+    }
+
+    /// drain next_turn 队列：合并所有 pending next_turn 提示为单条 user 消息
+    async fn drain_next_turn_queue(&mut self) {
+        let mut next_turn_texts: Vec<String> = Vec::new();
+        loop {
+            let next = {
+                let mut sess_guard = self.sess.write();
+                sess_guard.injection.next_turn.try_recv().ok()
+            };
+            match next {
+                Some(text) => {
+                    tracing::debug!(trace_id = %self.trace_id, "next_turn drained");
+                    next_turn_texts.push(text);
+                }
+                None => break,
+            }
+        }
+        if !next_turn_texts.is_empty() {
+            let merged = next_turn_texts.join("\n");
+            let mut sess_guard = self.sess.write();
+            sess_guard.conversation.append(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text(merged)],
+                interrupted: false,
+                metadata: None,
+            });
+            sess_guard.updated_at = chrono::Utc::now();
+        }
+    }
+
+    /// 中断时提取已 yield 的 assistant 文本作为 interrupt context
+    fn drain_interrupt_text(&self) -> String {
+        // 取最近一条 assistant 消息的 text（interrupt 路径已 append partial）
+        let sess_guard = self.sess.read();
+        let text = sess_guard
+            .conversation
+            .messages
+            .last()
+            .map(|m| {
+                m.content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default();
+        // §19.5: interrupt 后追加 user 消息标记中断点
+        // （read guard 释放后 append）
+        drop(sess_guard);
+        if !text.is_empty() {
+            self.append_message(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text(format!(
+                    "[interrupt: assistant was stopped after yielding {} chars]",
+                    text.len()
+                ))],
+                interrupted: true,
+                metadata: None,
+            });
+        }
+        text
+    }
+
     /// 检查 4 层熔断
     async fn check_fuses(&mut self) -> bool {
         if self.fuse_max_iter.increment_and_check() {
+            self.trace_event("FuseTriggered", crate::trace::EventSource::AgentLoop,
+                serde_json::json!({"fuse": "max_iter", "iteration": self.iteration, "max": self.opts.max_iterations}));
             let _ = self.emit(AgentEvent::Error {
                 class: ErrorClass::Irreversible,
                 message: format!("max iterations ({}) exceeded", self.opts.max_iterations),
                 context: serde_json::json!({"iteration": self.iteration}),
+            });
+            return true;
+        }
+        // cost budget 检查（累积值由 report() 维护）
+        if self.opts.cost_budget_usd.is_some()
+            && self.fuse_cost.accumulated_usd() >= self.opts.cost_budget_usd.unwrap_or(f64::MAX)
+        {
+            let _ = self.emit(AgentEvent::Error {
+                class: ErrorClass::Irreversible,
+                message: format!(
+                    "cost budget ${:.4} exceeded (spent ${:.4})",
+                    self.opts.cost_budget_usd.unwrap_or(f64::MAX),
+                    self.fuse_cost.accumulated_usd()
+                ),
+                context: serde_json::json!({"spent_usd": self.fuse_cost.accumulated_usd()}),
             });
             return true;
         }
@@ -269,8 +436,8 @@ impl LoopEngine {
             }
         };
 
-        // 2. render system prompt (simplified)
-        let system_prompt = String::new(); // TODO: PromptRegistry::render
+        // 2. memory context injection: load_project_memory → kg_scoped_recall → task_frontier
+        let system_prompt = self.build_system_prompt().await;
 
         // 3. build ProviderRequest
         let messages = self.render_messages();
@@ -296,7 +463,7 @@ impl LoopEngine {
         // 5. provider.stream
         let ctx = crate::provider::ProviderCtx {
             cancel: self.caps.cancel.clone(),
-            usage_sink: Arc::new(NoopUsageSink),
+            usage_sink: Arc::new(crate::error::NoopUsageSink),
             trace_span: tracing::Span::current(),
         };
 
@@ -375,7 +542,15 @@ impl LoopEngine {
             });
         }
 
-        let _ = self.emit(AgentEvent::Usage(usage));
+        let _ = self.emit(AgentEvent::Usage(usage.clone()));
+        // cost budget fuse: report usage
+        if self.fuse_cost.report(&usage) {
+            tracing::warn!(
+                trace_id = %self.trace_id,
+                spent = self.fuse_cost.accumulated_usd(),
+                "cost budget fuse triggered"
+            );
+        }
         let _ = self.emit(AgentEvent::MessageStop);
 
         StreamOutcome::Completed { stop_reason }
@@ -394,6 +569,8 @@ impl LoopEngine {
                 if let Some(spec) = &self.opts.acceptance_spec {
                     // 调用 VerificationEngine
                     let result = self.caps.verification.verify(spec, &self.caps).await;
+                    self.trace_event("VerificationGate", crate::trace::EventSource::AgentLoop,
+                        serde_json::json!({"has_spec": true, "result_type": match &result { Ok(r) => format!("{:?}", r), Err(_) => "error".to_string() }}));
                     match result {
                         Ok(alfred_proto::VerificationResult::Pass { evidence }) => {
                             let _ = self.emit(AgentEvent::Done { evidence: Some(evidence) });
@@ -492,6 +669,8 @@ impl LoopEngine {
     /// [continue 6] tool-dispatch: 根据 is_concurrency_safe 动态规划串行/并行
     async fn dispatch_tools(&mut self) -> bool {
         let tool_uses = std::mem::take(&mut self.pending_tool_uses);
+        self.trace_event("ToolDispatched", crate::trace::EventSource::AgentLoop,
+            serde_json::json!({"count": tool_uses.len(), "tools": tool_uses.iter().map(|t| &t.name).collect::<Vec<_>>()}));
 
         // 分区：concurrency_safe 工具可并行，非安全工具串行
         // 但权限检查必须串行（避免并发权限竞态）
@@ -632,9 +811,10 @@ impl LoopEngine {
                 let compactor = self.caps.compactor.clone();
                 let config = self.caps.config.clone();
                 let cancel = self.caps.cancel.clone();
+                let event_sink = self.caps.event_sink.clone();
                 let caps = Capabilities {
                     fs, shell, exec_env, session, permission, sandbox,
-                    memory, perception, verification, mcp, hooks, compactor, config, cancel,
+                    memory, perception, verification, mcp, hooks, compactor, config, cancel, event_sink,
                 };
                 let id = tc.id.clone();
                 safe_futures.push(tokio::spawn(async move {
@@ -720,15 +900,156 @@ impl LoopEngine {
 
     // ── 辅助方法 ──
 
+    /// 构建完整 system prompt：memory context + PromptRegistry::render
+    /// 设计 §7.2：load_project_memory → kg_scoped_recall → task_frontier → build system_prompt
+    async fn build_system_prompt(&mut self) -> String {
+        let cwd = self.caps.exec_env.cwd().to_path_buf();
+        let memory = self.caps.memory.clone();
+
+        // 1. load_project_memory
+        let project_memory = match memory.load_project_memory(&cwd).await {
+            Ok(pm) => pm,
+            Err(e) => {
+                tracing::warn!(trace_id = %self.trace_id, error = ?e, "load_project_memory failed");
+                alfred_core_memory::ProjectMemory {
+                    sections: vec![],
+                    source_path: std::path::PathBuf::new(),
+                }
+            }
+        };
+
+        // 2. kg_scoped_recall（基于最近 user 消息）
+        let query = {
+            let sess_guard = self.sess.read();
+            sess_guard
+                .conversation
+                .active_messages()
+                .iter()
+                .rev()
+                .find(|m| matches!(m.role, Role::User))
+                .map(|m| {
+                    m.content
+                        .iter()
+                        .filter_map(|b| match b {
+                            ContentBlock::Text(t) => Some(t.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default()
+        };
+        let scope = alfred_proto::RecallScope {
+            min_score: 0.0,
+            decay_factor: 1.0,
+            max_results: 10,
+        };
+        let recalled = match memory.kg_scoped_recall(&query, &scope).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                tracing::warn!(trace_id = %self.trace_id, error = ?e, "kg_scoped_recall failed");
+                vec![]
+            }
+        };
+
+        // 3. task_frontier（如有 DAG）
+        let task_entries: Vec<String> = if let Some(dag_id) = &self.opts.task_dag_id {
+            match memory.task_frontier(dag_id).await {
+                Ok(tasks) => tasks
+                    .iter()
+                    .map(|t| format!("- task {} (step {}): {:?}", t.id.as_str(), t.step_index, t.status))
+                    .collect(),
+                Err(e) => {
+                    tracing::warn!(trace_id = %self.trace_id, error = ?e, "task_frontier failed");
+                    vec![]
+                }
+            }
+        } else {
+            vec![]
+        };
+
+        // 4. emit MemoryRecall 事件
+        if !recalled.is_empty() {
+            let _ = self.emit(AgentEvent::MemoryRecall {
+                entries: recalled.clone(),
+            });
+        }
+
+        // 5. 拼装 memory context section
+        let mut memory_ctx = String::new();
+        if !project_memory.sections.is_empty() {
+            memory_ctx.push_str("# Project Memory\n");
+            for section in &project_memory.sections {
+                memory_ctx.push_str(&format!("## {}\n{}\n", section.heading, section.content));
+            }
+        }
+        if !recalled.is_empty() {
+            memory_ctx.push_str("# Relevant Memories\n");
+            for entry in &recalled {
+                memory_ctx.push_str(&format!(
+                    "- {:.3}: {}\n",
+                    entry.score, entry.entity.content
+                ));
+            }
+        }
+        if !task_entries.is_empty() {
+            memory_ctx.push_str("# Task Frontier\n");
+            for t in &task_entries {
+                memory_ctx.push_str(t);
+                memory_ctx.push('\n');
+            }
+        }
+
+        // 6. PromptRegistry::render（注入 memory_ctx 作为 dynamic section override）
+        let sess_guard = self.sess.read();
+        let prompt_ctx = PromptCtx {
+            session: &sess_guard,
+            caps: &self.caps,
+            opts: &self.opts,
+        };
+        let mut config = self.opts.prompt_config.clone();
+        if !memory_ctx.is_empty() {
+            config
+                .section_overrides
+                .insert("memory_context".to_string(), memory_ctx);
+        }
+        let rendered = self.prompts.render(&prompt_ctx, &config);
+        rendered
+    }
+
     fn emit(&self, event: AgentEvent) -> Result<(), ErrorKind> {
+        let id = self
+            .event_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let turn = self
+            .turn_index
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let envelope = EventEnvelope::new(event.clone(), id, turn, self.trace_id.clone());
+
         let ui = self.ui.clone();
-        let event_clone = event.clone();
+        let payload = envelope.payload.clone();
         tokio::spawn(async move {
-            ui.emit(&event_clone).await;
+            ui.emit(&payload).await;
         });
-        // best-effort send
-        let _ = self.event_tx.try_send(Ok(event));
+        // best-effort send（发送 payload，envelope 元数据通过 SSE 层附加）
+        let _ = self.event_tx.try_send(Ok(envelope.payload));
         Ok(())
+    }
+
+    /// 追加事件到 EventSink（可观测/可重放）
+    fn trace_event(&self, event_type: &str, source: crate::trace::EventSource, payload: serde_json::Value) {
+        let seq = self.event_id.load(std::sync::atomic::Ordering::Relaxed) as u64;
+        let event = crate::trace::TraceEvent {
+            trace_id: self.trace_id.clone(),
+            span_id: self.trace_id.clone(),
+            parent_span_id: None,
+            source: source.as_str().to_string(),
+            crate_name: "alfred-core".to_string(),
+            event_type: event_type.to_string(),
+            payload,
+            seq,
+        };
+        self.caps.event_sink.append(event);
     }
 
     fn estimate_tokens(&self) -> u32 {
@@ -901,10 +1222,4 @@ pub enum ContinuePoint {
     MaxTokens,        // 5
     ToolDispatch,     // 6
     ErrorRecovery,    // 7
-}
-
-/// Noop UsageSink
-struct NoopUsageSink;
-impl crate::error::UsageSink for NoopUsageSink {
-    fn report(&self, _usage: Usage) {}
 }

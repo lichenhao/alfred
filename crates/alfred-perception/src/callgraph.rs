@@ -1,18 +1,12 @@
-//! 调用图 — 简化实现：扫描函数定义，并在函数体内搜索函数调用
+//! 调用图 — 基于 tree-sitter AST 的函数调用分析
 //!
-//! 函数体范围通过花括号匹配近似确定（Wave 2 简化方案）。
+//! 遍历 AST 找 function_item 节点，在其 body 子树中查找 call_expression，
+//! 提取被调用函数名。能识别方法调用（obj.method()）和宏调用。
 
 use std::path::{Path, PathBuf};
 
-use regex::Regex;
-
 use alfred_core::{CallEdge, CallGraph, CallNode};
 use alfred_proto::PerceptionError;
-
-struct FnDef {
-    name: String,
-    body: String,
-}
 
 /// 构建 `cwd` 下所有 Rust 源文件的调用图
 pub(crate) fn build_call_graph(cwd: &Path) -> Result<CallGraph, PerceptionError> {
@@ -23,7 +17,7 @@ pub(crate) fn build_call_graph(cwd: &Path) -> Result<CallGraph, PerceptionError>
         let Ok(content) = std::fs::read_to_string(f) else {
             continue;
         };
-        for def in extract_functions(&content) {
+        for def in extract_functions_via_ast(&content) {
             all_defs.push(def);
         }
     }
@@ -41,24 +35,21 @@ pub(crate) fn build_call_graph(cwd: &Path) -> Result<CallGraph, PerceptionError>
         .collect();
     let mut edges = Vec::new();
 
-    let call_re = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(").expect("call regex");
+    // 用 AST 提取的 call_expressions
     for caller in &all_defs {
-        for cap in call_re.captures_iter(&caller.body) {
-            let callee = cap.get(1).unwrap().as_str();
-            // 控制流关键字不是函数调用
+        for callee in &caller.calls {
             if is_keyword(callee) {
                 continue;
             }
-            // 仅记录已知函数间的调用（简化：避免噪声）
-            if !known.contains(callee) {
+            if !known.contains(callee.as_str()) {
                 continue;
             }
-            if callee == caller.name {
+            if callee == &caller.name {
                 continue; // 跳过自递归边以减少噪声
             }
             edges.push(CallEdge {
                 caller: caller.name.clone(),
-                callee: callee.to_string(),
+                callee: callee.clone(),
             });
         }
     }
@@ -76,6 +67,134 @@ pub(crate) fn build_call_graph(cwd: &Path) -> Result<CallGraph, PerceptionError>
     edges.dedup_by(|a, b| a.caller == b.caller && a.callee == b.callee);
 
     Ok(CallGraph { nodes, edges })
+}
+
+struct FnDef {
+    name: String,
+    calls: Vec<String>,
+}
+
+/// 用 tree-sitter AST 提取函数定义及其调用
+fn extract_functions_via_ast(content: &str) -> Vec<FnDef> {
+    let mut defs = Vec::new();
+
+    let mut parser = tree_sitter::Parser::new();
+    let lang: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+    if parser.set_language(&lang).is_err() {
+        return defs;
+    }
+
+    let tree = match parser.parse(content, None) {
+        Some(t) => t,
+        None => return defs,
+    };
+
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+
+    // 递归遍历找 function_item
+    collect_fn_defs(&mut cursor, content, &mut defs);
+
+    defs
+}
+
+/// 递归遍历 AST，收集函数定义及其调用
+fn collect_fn_defs(
+    cursor: &mut tree_sitter::TreeCursor,
+    source: &str,
+    defs: &mut Vec<FnDef>,
+) {
+    let node = cursor.node();
+
+    if node.kind() == "function_item" || node.kind() == "function_signature_item" {
+        // 提取函数名
+        let name = node
+            .child_by_field_name("name")
+            .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+
+        if !name.is_empty() {
+            // 在函数 body 中查找 call_expression
+            let mut calls = Vec::new();
+            let body = node.child_by_field_name("body");
+            if let Some(body) = body {
+                let mut body_cursor = body.walk();
+                collect_calls(&mut body_cursor, source, &mut calls);
+            }
+            defs.push(FnDef { name, calls });
+        }
+    }
+
+    // 递归子节点
+    if cursor.goto_first_child() {
+        loop {
+            collect_fn_defs(cursor, source, defs);
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+        cursor.goto_parent();
+    }
+}
+
+/// 递归遍历 AST 节点，收集 call_expression 中的函数名
+fn collect_calls(
+    cursor: &mut tree_sitter::TreeCursor,
+    source: &str,
+    calls: &mut Vec<String>,
+) {
+    let node = cursor.node();
+
+    if node.kind() == "call_expression" {
+        // call_expression 的第一个子节点是 function（通常是 identifier 或 field_expression）
+        if let Some(func) = node.child_by_field_name("function") {
+            if let Some(name) = extract_call_name(&func, source) {
+                calls.push(name);
+            }
+        }
+    }
+
+    // 也收集 macro_invocation
+    if node.kind() == "macro_invocation" {
+        if let Some(macro_id) = node.child_by_field_name("macro") {
+            if let Ok(text) = macro_id.utf8_text(source.as_bytes()) {
+                calls.push(text.to_string());
+            }
+        }
+    }
+
+    // 递归子节点
+    if cursor.goto_first_child() {
+        loop {
+            collect_calls(cursor, source, calls);
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+        cursor.goto_parent();
+    }
+}
+
+/// 从 call_expression 的 function 节点提取被调用函数名
+/// 支持：identifier（foo()）、field_expression（obj.method()）
+fn extract_call_name(node: &tree_sitter::Node, source: &str) -> Option<String> {
+    match node.kind() {
+        "identifier" => node.utf8_text(source.as_bytes()).ok().map(|s| s.to_string()),
+        "field_expression" => {
+            // obj.method() → 提取 method 名
+            node.child_by_field_name("field")
+                .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+                .map(|s| s.to_string())
+        }
+ "scoped_identifier" => {
+            // Module::function() → 提取最后一段
+            node.utf8_text(source.as_bytes())
+                .ok()
+                .map(|s| s.rsplit("::").next().unwrap_or(s).to_string())
+        }
+        _ => None,
+    }
 }
 
 fn collect_rust_files(root: &Path) -> Vec<PathBuf> {
@@ -103,60 +222,6 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
-}
-
-fn extract_functions(content: &str) -> Vec<FnDef> {
-    let re = Regex::new(
-        r"\b(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)",
-    )
-    .expect("fn regex");
-
-    let chars: Vec<char> = content.chars().collect();
-    let mut defs = Vec::new();
-
-    for cap in re.captures_iter(content) {
-        let name = cap.name("name").unwrap().as_str().to_string();
-        // 找到 `(` 之后第一个 `{` 作为函数体起点
-        let match_end = cap.get(0).unwrap().end();
-        let mut i = match_end;
-        // 跳过参数列表与返回类型直到 `{`
-        while i < chars.len() && chars[i] != '{' {
-            i += 1;
-        }
-        if i >= chars.len() {
-            continue;
-        }
-        let body = match_brace(&chars, i);
-        defs.push(FnDef { name, body });
-    }
-
-    defs
-}
-
-/// 从 `{` 位置开始匹配到对应的 `}`，返回内部内容（不含外层花括号）
-fn match_brace(chars: &[char], start: usize) -> String {
-    let mut depth = 0i32;
-    let mut buf = String::new();
-    let mut i = start;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '{' {
-            depth += 1;
-            if depth > 1 {
-                buf.push(c);
-            }
-        } else if c == '}' {
-            depth -= 1;
-            if depth == 0 {
-                break;
-            }
-            buf.push(c);
-        } else if depth > 0 {
-            buf.push(c);
-        }
-        i += 1;
-    }
-    buf
 }
 
 fn is_keyword(s: &str) -> bool {

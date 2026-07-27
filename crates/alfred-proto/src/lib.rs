@@ -19,7 +19,7 @@ pub mod verification;
 pub mod provider;
 
 pub use message::{ContentBlock, Message, MessageMetadata, Role};
-pub use event::{AgentEvent, UiPanelKind};
+pub use event::{AgentEvent, EventEnvelope, UiPanelKind};
 pub use tool::{
     CacheScope, PerceptionCategory, ToolCall, ToolDefinition, ToolInput, ToolMetadata,
     ToolResult, ToolUpdate,
@@ -35,7 +35,7 @@ pub use ui::{
     UserQuestionRequest, VerificationAction, VerificationOption, VerificationPromptRequest,
     VerificationResponse, PermissionAskRequest,
 };
-pub use session::{SessionConfig, SessionId, SessionMeta, SessionMode, SessionModeSnapshot, SuspendInfo};
+pub use session::{SessionConfig, SessionId, SessionMeta, SessionMode, SessionModeSnapshot, SuspendInfo, PartialState};
 pub use usage::{TokenBudget, Usage};
 pub use stream::{CacheBreakpoint, StopReason, StreamChunk};
 pub use model::{

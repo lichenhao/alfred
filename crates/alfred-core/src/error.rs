@@ -10,3 +10,9 @@ pub use alfred_proto::{
 pub trait UsageSink: Send + Sync {
     fn report(&self, usage: alfred_proto::Usage);
 }
+
+/// Noop UsageSink（测试/精简部署用）
+pub struct NoopUsageSink;
+impl UsageSink for NoopUsageSink {
+    fn report(&self, _usage: alfred_proto::Usage) {}
+}

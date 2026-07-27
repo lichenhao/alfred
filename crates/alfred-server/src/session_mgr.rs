@@ -5,9 +5,10 @@
 use std::sync::Arc;
 
 use dashmap::DashMap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::mpsc;
 
+use alfred_core::injection::SteerRequest;
 use alfred_proto::{AgentEvent, SessionId};
 use tokio_util::sync::CancellationToken;
 
@@ -16,19 +17,25 @@ pub struct SessionChannel {
     pub event_tx: mpsc::Sender<AgentEvent>,
     pub pending_respond: RwLock<Option<tokio::sync::oneshot::Sender<serde_json::Value>>>,
     /// steer 注入通道（inter-turn 追加需求）
-    pub steer_tx: mpsc::Sender<String>,
+    pub steer_tx: mpsc::Sender<SteerRequest>,
     /// interrupt 取消令牌（in-stream 中断）
     pub interrupt_cancel: CancellationToken,
     /// follow_up 注入通道（post-run 续跑）
     pub follow_up_tx: mpsc::Sender<String>,
+    /// next_turn 注入通道
+    pub next_turn_tx: mpsc::Sender<String>,
+    /// receiver 端（build_injection 时 take，只能取一次）
+    steer_rx: Mutex<Option<mpsc::Receiver<SteerRequest>>>,
+    follow_up_rx: Mutex<Option<mpsc::Receiver<String>>>,
+    next_turn_rx: Mutex<Option<mpsc::Receiver<String>>>,
 }
 
 impl SessionChannel {
     pub fn new() -> (Self, mpsc::Receiver<AgentEvent>) {
         let (event_tx, event_rx) = mpsc::channel(256);
-        let (steer_tx, steer_rx) = mpsc::channel::<String>(16);
+        let (steer_tx, steer_rx) = mpsc::channel::<SteerRequest>(16);
         let (follow_up_tx, follow_up_rx) = mpsc::channel::<String>(16);
-        let (_next_turn_tx, next_turn_rx) = mpsc::channel::<String>(16);
+        let (next_turn_tx, next_turn_rx) = mpsc::channel::<String>(16);
         (
             Self {
                 event_tx,
@@ -36,22 +43,38 @@ impl SessionChannel {
                 steer_tx,
                 interrupt_cancel: CancellationToken::new(),
                 follow_up_tx,
+                next_turn_tx,
+                steer_rx: Mutex::new(Some(steer_rx)),
+                follow_up_rx: Mutex::new(Some(follow_up_rx)),
+                next_turn_rx: Mutex::new(Some(next_turn_rx)),
             },
             event_rx,
         )
     }
 
     /// 构建 InjectionChannels（用于 AgentLoop）
-    /// receiver 端从 SessionChannel 的 sender 创建
+    /// 消耗 SessionChannel 中存储的 receiver（只能调用一次）
     pub fn build_injection(&self) -> alfred_core::injection::InjectionChannels {
-        let (_, steer_rx) = mpsc::channel(16);
-        let (_, follow_up_rx) = mpsc::channel(16);
-        let (_, next_turn_rx) = mpsc::channel(16);
+        let steer = self
+            .steer_rx
+            .lock()
+            .take()
+            .expect("build_injection called twice on same SessionChannel");
+        let follow_up = self
+            .follow_up_rx
+            .lock()
+            .take()
+            .expect("build_injection called twice on same SessionChannel");
+        let next_turn = self
+            .next_turn_rx
+            .lock()
+            .take()
+            .expect("build_injection called twice on same SessionChannel");
         alfred_core::injection::InjectionChannels {
-            steer: steer_rx,
+            steer,
             interrupt: self.interrupt_cancel.clone(),
-            follow_up: follow_up_rx,
-            next_turn: next_turn_rx,
+            follow_up,
+            next_turn,
             mode: alfred_core::injection::QueueMode::All,
             steer_propagation: alfred_core::injection::SteerPropagation::None,
         }

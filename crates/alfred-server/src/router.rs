@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Path, State},
+    http::HeaderMap,
     response::{IntoResponse, Sse},
     routing::{get, post, delete},
     Json, Router,
@@ -28,6 +29,29 @@ use crate::engine::EngineHandle;
 pub struct AppState {
     pub session_mgr: Arc<SessionManager>,
     pub engine: Arc<EngineHandle>,
+    /// goal_id → 事件广播通道（broadcast 支持多消费者 SSE 订阅）
+    pub goal_channels: Arc<dashmap::DashMap<String, tokio::sync::broadcast::Sender<AgentEvent>>>,
+}
+
+impl AppState {
+    /// 用 mock engine 构建测试用 AppState
+    pub fn new_mock() -> Self {
+        Self {
+            session_mgr: Arc::new(SessionManager::new()),
+            engine: Arc::new(EngineHandle::new_mock()),
+            goal_channels: Arc::new(dashmap::DashMap::new()),
+        }
+    }
+}
+
+/// 从 header 提取 tenant_id，缺失时返回 "default"
+fn extract_tenant(headers: &HeaderMap) -> String {
+    headers
+        .get("x-tenant-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string()
 }
 
 /// 创建 axum router
@@ -81,10 +105,11 @@ async fn create_session(
 async fn delete_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Json<DeleteResult> {
-    // 简化：不验证 tenant（实际从 header 提取）
+    let tenant = extract_tenant(&headers);
     let session_id = SessionId(id);
-    let deleted = state.session_mgr.delete_session("default", &session_id);
+    let deleted = state.session_mgr.delete_session(&tenant, &session_id);
     Json(DeleteResult { deleted })
 }
 
@@ -123,6 +148,8 @@ async fn send_message(
 
     // 构建 AgentLoop 事件流
     let agent_stream = state.engine.start_run(
+        state.session_mgr.clone(),
+        req.tenant_id.clone(),
         session_id.clone(),
         channel.clone(),
         req.message.clone(),
@@ -148,7 +175,7 @@ async fn session_events(
     State(_state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    // 简化：返回空流（实际从 session event channel 读取）
+    // TODO(简化): 见 issues/P-03（返回空流，实际从 session event channel 读取）
     let (_, rx) = mpsc::channel::<AgentEvent>(1);
     let stream = ReceiverStream::new(rx).map(|event| {
         Ok::<_, std::convert::Infallible>(sse_event("event", &serde_json::to_value(&event).unwrap_or_default()))
@@ -171,7 +198,11 @@ async fn steer(
     let session_id = SessionId(id);
     if let Some(channel) = state.session_mgr.get_session(&req.tenant_id, &session_id) {
         // 注入 steer 文本到 InjectionChannels
-        let accepted = channel.steer_tx.try_send(req.text.clone()).is_ok();
+        let steer_req = alfred_core::injection::SteerRequest {
+            text: req.text.clone(),
+            propagate_to_subagent: None,
+        };
+        let accepted = channel.steer_tx.try_send(steer_req).is_ok();
         if accepted {
             let _ = channel.event_tx.send(AgentEvent::SteerInjected {
                 text: req.text.clone(),
@@ -192,9 +223,11 @@ struct SteerResult {
 async fn interrupt(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Json<InterruptResult> {
+    let tenant = extract_tenant(&headers);
     let session_id = SessionId(id);
-    if let Some(channel) = state.session_mgr.get_session("default", &session_id) {
+    if let Some(channel) = state.session_mgr.get_session(&tenant, &session_id) {
         // 触发 CancellationToken 中断
         channel.interrupt_cancel.cancel();
         let _ = channel.event_tx.send(AgentEvent::InterruptProcessed {
@@ -224,8 +257,24 @@ async fn respond(
     Json(req): Json<RespondRequest>,
 ) -> Json<RespondResult> {
     let session_id = SessionId(id);
-    // 实际实现：通过 pending_respond channel 发送响应
-    Json(RespondResult { accepted: true })
+    if let Some(channel) = state.session_mgr.get_session(&req.tenant_id, &session_id) {
+        let sender = {
+            let mut guard = channel.pending_respond.write();
+            guard.take()
+        };
+        match sender {
+            Some(tx) => {
+                let accepted = tx.send(req.response).is_ok();
+                Json(RespondResult { accepted })
+            }
+            None => {
+                // 没有 pending respond——可能是超时或无活跃 interact
+                Json(RespondResult { accepted: false })
+            }
+        }
+    } else {
+        Json(RespondResult { accepted: false })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -237,14 +286,20 @@ struct RespondResult {
 async fn continue_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Json<ContinueResult> {
+    let tenant = extract_tenant(&headers);
     let session_id = SessionId(id);
-    // 查找 session channel，推送 ContinueResumed 事件
-    // 实际恢复需要 SessionStore load + spawn AgentLoop
-    if let Some(channel) = state.session_mgr.get_session("default", &session_id) {
+    // 查找 session channel，触发 ContinueResumed 事件
+    // 注意：完整恢复需要 SessionStore load + 重建 InjectionChannels + spawn AgentLoop
+    // 这里通过 EngineHandle 重新 spawn（使用现有 channel）
+    if let Some(channel) = state.session_mgr.get_session(&tenant, &session_id) {
         let _ = channel.event_tx.send(AgentEvent::ContinueResumed {
             interruption_point: "resumed".to_string(),
         }).await;
+        // spawn 续跑（使用空 user message，conversation 由 session 保持）
+        // 实际实现需要 SessionStore 持久化恢复，此处触发事件通知
+        tracing::info!(session_id = session_id.as_str(), "continue requested");
         Json(ContinueResult { resumed: true })
     } else {
         Json(ContinueResult { resumed: false })
@@ -299,16 +354,60 @@ async fn create_goal(
 ) -> Json<CreateGoalResponse> {
     let goal_id = uuid::Uuid::new_v4().to_string();
 
-    // spawn goal execution in background
-    // goal 推送事件到 session_mgr 的 default tenant
-    // 实际实现用 GoalCommander，这里用 EngineHandle.start_run 简化
+    // 创建 goal 事件广播通道（broadcast 支持多 SSE 消费者）
+    let (goal_tx, _) = tokio::sync::broadcast::channel::<AgentEvent>(256);
+    state.goal_channels.insert(goal_id.clone(), goal_tx.clone());
+
+    // spawn goal 执行：通过 GoalCommander 分派
     let goal_id_clone = goal_id.clone();
-    let _description = req.description.clone();
+    let description = req.description.clone();
     let _state = state.clone();
+    let caps = _state.engine.caps_template.clone_for_spawn();
+    let provider = _state.engine.provider.clone();
+    let tools = _state.engine.tools.clone();
+    let router = _state.engine.router.clone();
     tokio::spawn(async move {
-        // goal 执行异步进行，事件通过 goal_events SSE 获取
-        // 简化：记录 goal_id，实际执行需要 GoalCommander + officers
-        tracing::info!("goal {} created: {}", goal_id_clone, _description);
+        tracing::info!(goal_id = %goal_id_clone, description = %description, "goal execution started");
+
+        // 推送 TaskStart 事件
+        let _ = goal_tx.send(AgentEvent::TaskStart {
+            task_id: alfred_proto::TaskId(goal_id_clone.clone()),
+        });
+
+        // 构建最小 GoalCommander + BaseAgent officer
+        use alfred_swarm::{GoalCommander, GoalSpec, SwarmStrategy};
+        use alfred_swarm::agent::{BaseAgent, AgentRole};
+        let session_id = alfred_proto::SessionId::new();
+        let commander = GoalCommander::new(session_id, SwarmStrategy::Hierarchical);
+        let officer = std::sync::Arc::new(BaseAgent::new("officer-1".to_string(), AgentRole::Officer));
+        commander.register_officer(officer);
+
+        let spec = GoalSpec {
+            goal_id: goal_id_clone.clone(),
+            description,
+            delivery_standard: "completed".to_string(),
+            criteria: vec![],
+            constraints: alfred_swarm::commander::GoalConstraints::default(),
+        };
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        match commander.execute(spec, &caps, cancel).await {
+            Ok(result) => {
+                let _ = goal_tx.send(AgentEvent::TaskDone {
+                    task_id: alfred_proto::TaskId(goal_id_clone.clone()),
+                });
+                tracing::info!(goal_id = %goal_id_clone, success = result.success, "goal completed");
+            }
+            Err(e) => {
+                let _ = goal_tx.send(AgentEvent::TaskFailed {
+                    task_id: alfred_proto::TaskId(goal_id_clone.clone()),
+                    error: format!("{:?}", e),
+                });
+                tracing::warn!(goal_id = %goal_id_clone, error = ?e, "goal failed");
+            }
+        }
+        // 关闭通道
+        drop(goal_tx);
     });
 
     Json(CreateGoalResponse {
@@ -323,12 +422,27 @@ struct CreateGoalResponse {
 
 /// goal 事件流
 async fn goal_events(
+    State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let (_, rx) = mpsc::channel::<AgentEvent>(1);
-    let stream = ReceiverStream::new(rx).map(|event| {
-        Ok::<_, std::convert::Infallible>(sse_event("goal_event", &serde_json::to_value(&event).unwrap_or_default()))
-    });
+    // 从 goal_channels 获取 broadcast sender，订阅接收者用于 SSE 流
+    let goal_tx = state.goal_channels.get(&id).map(|e| e.clone());
+
+    let stream: Pin<Box<dyn tokio_stream::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>> + Send>> =
+        if let Some(tx) = goal_tx {
+            // goal 正在运行——订阅其事件
+            let mut rx = tx.subscribe();
+            Box::pin(async_stream::stream! {
+                while let Ok(event) = rx.recv().await {
+                    yield Ok::<_, std::convert::Infallible>(
+                        sse_event("goal_event", &serde_json::to_value(&event).unwrap_or_default())
+                    );
+                }
+            })
+        } else {
+            // goal 不存在——返回空流
+            Box::pin(tokio_stream::empty())
+        };
     Sse::new(stream)
 }
 
@@ -349,10 +463,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_health() {
-        let state = AppState {
-            session_mgr: Arc::new(SessionManager::new()),
-            engine: Arc::new(EngineHandle::new_mock()),
-        };
+        let state = AppState::new_mock();
         let app = create_router(state);
 
         let response = app
@@ -365,10 +476,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_session() {
-        let state = AppState {
-            session_mgr: Arc::new(SessionManager::new()),
-            engine: Arc::new(EngineHandle::new_mock()),
-        };
+        let state = AppState::new_mock();
         let app = create_router(state);
 
         let response = app
@@ -392,10 +500,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_goal() {
-        let state = AppState {
-            session_mgr: Arc::new(SessionManager::new()),
-            engine: Arc::new(EngineHandle::new_mock()),
-        };
+        let state = AppState::new_mock();
         let app = create_router(state);
 
         let response = app
@@ -420,10 +525,7 @@ mod tests {
     #[tokio::test]
     async fn test_multi_tenant_isolation() {
         // tenant A 创建 session，tenant B 不能访问
-        let state = AppState {
-            session_mgr: Arc::new(SessionManager::new()),
-            engine: Arc::new(EngineHandle::new_mock()),
-        };
+        let state = AppState::new_mock();
 
         // tenant A 创建 session
         let (session_id_a, _rx_a) = state.session_mgr.create_session("tenant-a");
@@ -443,10 +545,7 @@ mod tests {
     #[tokio::test]
     async fn test_multi_tenant_delete_isolation() {
         // tenant B 不能删除 tenant A 的 session
-        let state = AppState {
-            session_mgr: Arc::new(SessionManager::new()),
-            engine: Arc::new(EngineHandle::new_mock()),
-        };
+        let state = AppState::new_mock();
 
         let (session_id_a, _rx) = state.session_mgr.create_session("tenant-a");
 
@@ -462,10 +561,7 @@ mod tests {
     #[tokio::test]
     async fn test_session_isolation_different_tenants() {
         // 相同 session_id 在不同 tenant 下是独立的
-        let state = AppState {
-            session_mgr: Arc::new(SessionManager::new()),
-            engine: Arc::new(EngineHandle::new_mock()),
-        };
+        let state = AppState::new_mock();
 
         let (id1, _) = state.session_mgr.create_session("tenant-1");
         let (id2, _) = state.session_mgr.create_session("tenant-2");

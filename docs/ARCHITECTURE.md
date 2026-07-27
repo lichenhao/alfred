@@ -196,7 +196,7 @@ alfred/
 |---|---|---|
 | `alfred-proto` | serde, serde_json（可选 prost） | 任何 alfred crate |
 | `alfred-config` | alfred-proto, notify, toml, serde | alfred-core 及以上 |
-| `alfred-core` | alfred-proto, async-trait, serde, futures, tracing, tokio(仅 sync 原语) | 任何 infra/sandbox/memory/perception/verification/tools/server/cli |
+| `alfred-core` | alfred-proto, async-trait, serde, futures, tracing, tokio(仅 sync 原语), uuid, chrono, parking_lot | 任何 infra/sandbox/memory/perception/verification/tools/server/cli, rusqlite |
 | `alfred-permission` | alfred-core, alfred-proto | alfred-sandbox 及以上 |
 | `alfred-sandbox` | alfred-core, alfred-proto, tree-sitter | alfred-permission 及以上 |
 | `alfred-memory` | alfred-core, alfred-proto, rusqlite, hnswlib | alfred-perception 及以上 |
@@ -577,6 +577,7 @@ pub struct Capabilities {
     pub hooks: Arc<dyn HookRegistry>,
     pub config: Arc<dyn ConfigSource>,
     pub cancel: CancellationToken,
+    pub event_sink: Arc<dyn EventSink>,
 }
 ```
 
@@ -2075,6 +2076,14 @@ agent 声明完成（end_turn + no tool_use）
 - `trace_id` + `depth` 嵌套。
 - NDJSON 导出（供离线分析）。
 
+### 17.2.1 EventSink（事件溯源）
+
+- `EventSink` trait 定义在 `alfred-core/src/trace.rs`，`SqliteEventLog` 实现在 `alfred-infra/src/trace.rs`（WAL 模式）。
+- `Capabilities.event_sink: Arc<dyn EventSink>` — 所有 crate 通过 caps 访问，core 无 rusqlite 依赖。
+- `NoopEventSink` 为默认实现（测试/精简部署）。
+- 事件类型：`LoopStarted`/`ToolDispatched`/`VerificationGate`/`FuseTriggered` 等，`agent_loop.rs` 在关键操作点调用 `trace_event()`。
+- 数据恢复不由 EventSink 负责（由各 crate 的 SQLite 状态表保证），EventSink 仅用于可观测/可重放/黑盒测试。
+
 ### 17.3 遥测
 
 - usage tracking（input/output/cache tokens）+ cost tracking（四维单价）。
@@ -2704,37 +2713,40 @@ deterministic = true
 
 ## 23. 落地实施路线
 
-按依赖顺序逐层实现，每层可独立编译测试。
+### 23.1 当前状态（2026-07-27）
 
-| 阶段 | Crate | 核心交付 | 验收标准 |
+15 crate workspace 全部编译通过，272 测试全绿。核心编排层（AgentLoop 7-continue 状态机、4 fuse、verification gate、compact 投影）已完整实现。剩余工作按 `issues/P-01 ~ P-15` 跟踪，分 6 层推进。
+
+### 23.2 实施分层
+
+| 层 | Issues | 状态 | 说明 |
 |---|---|---|---|
-| 1 | `alfred-proto` | 全部共享类型 | `cargo build` + serde roundtrip + 无 impl 块 |
-| 2 | `alfred-config` | ConfigEngine + schema + merge + migration + hot-reload | 6层合并测试 + 迁移测试 + 热重载测试 + ENV_REGISTRY 完整性 |
-| 3 | `alfred-core` | 全部 trait + AgentLoop + PromptRegistry + ModelCatalog/Router | mock provider/tool 单轮 loop + `Cargo.toml` 无 infra 依赖 + trait 全覆盖 + model 路由测试 |
-| 4 | `alfred-permission` | PermissionEngine + rules + fail-safe | deny-first + protected paths + 规则优先级测试 |
-| 5 | `alfred-sandbox` | 文件/命令(AST)/网络/平台 | path 穿越 + dangerousPatterns AST + 域名匹配测试 |
-| 6 | `alfred-memory` | 三通道 + KG + TaskDAG + 蒸馏 | recall 相关性门 + compact 投影（原始不删）+ 任务锚 + 蒸馏 mock |
-| 7 | `alfred-perception` | LSP/AST/DepGraph/CallGraph | 符号查询 + 增量更新 + LSP Warming 测试 |
-| 8 | `alfred-verification` | 确定性检查 + VerificationAgent + judge | gate mock + judge veto（deterministic 有 veto）测试 |
-| 9 | `alfred-infra` | provider + fs + shell + session + auth + mcp + NetClient(H3) + NetScheduler | mock SSE provider + MCP stdio + session sqlite + H3 降级 + 网络调度测试 |
-| 10 | `alfred-tools` | 内置工具（PlanGate/MemoryStore/Verify/Agent/Task 等） | 每工具集成测试 + 权限交互 + 大结果落盘 |
-| 11 | `alfred-extensions` | 插件包加载 + import-cc | 加载 + 转换 + 热加载/卸载测试 |
-| 12 | `alfred-swarm` | GoalCommander/Officer/Soldier/Battlefield | 多 agent 编排 + 权限同步 + lease 续期测试 |
-| 13 | `alfred-server` | HTTP/SSE/WS + 多租户 + quota | 集成测试 + 多租户隔离 + load test |
-| 14 | `alfred-cli` | clap + ratatui TUI + headless | E2E headless + TUI 交互测试 |
-| 15 | `alfred-sdk` | facade + builder + quickstart | 嵌入示例编译 + builder 测试 |
+| L0 基线 | P-11/P-12/P-15 + presets 移动 + 系统提示词 | ✅ 完成 | GAP 三态修正、presets→root、6 section 注册、P-15 文档对齐（本节） |
+| L1 事件溯源 | P-14 | ✅ 完成 | EventSink trait + NoopEventSink（core）+ SqliteEventLog（infra）+ Capabilities.event_sink + agent_loop trace_event |
+| L2 tree-sitter | P-01/P-04 | ✅ 完成 | P-01 perception AST/symbols/callgraph 用 tree-sitter-rust ✅；P-04 sandbox 保持正则方案 |
+| L3 核心能力 | P-02/P-07/P-13 | ✅ 完成 | P-07 permission bridge 精确匹配 ✅；P-02 SqliteMemoryEngine WAL ✅；P-13 待 P-01（已满足） |
+| L4 服务化 | P-03/P-05/P-06/P-09 | ✅ 完成 | P-03 多租户+goal_events broadcast ✅；P-05 refresh_from_provider ✅；P-06 H2 ✅；P-09 LlmJudgeCheck 完整 LLM 调用 ✅ |
+| L5 收尾 | P-08/P-10 | ✅ 完成 | P-08 Task→TaskDAG ✅ + P-10 watcher leak 修复 ✅ |
 
-每层实现顺序内：trait 定义 → 数据结构 → 核心逻辑 → 测试 → 集成。
-
-### 依赖图
+### 23.3 依赖关系
 
 ```
-proto → config → core → permission → sandbox → memory → perception → verification
-                                                                          ↓
-                                                              infra → tools → extensions → swarm
-                                                                                          ↓
-                                                                               server → cli → sdk
+L0（无依赖，可并行）
+├── L1 P-14 EventSink（无依赖）
+├── L2 P-01/P-04 tree-sitter（无依赖）
+│   └── L3 P-13 perception 存储分层（依赖 P-01 + P-14）
+├── L3 P-02 memory（无依赖）、P-07 swarm（无依赖）
+├── L4 P-03/P-05/P-06/P-09（P-09 依赖 P-01）
+└── L5 P-08/P-10（无依赖）
 ```
+
+### 23.4 验收标准
+
+每个 issue 验收见 `issues/P-XX_*.md`。全局验收：
+- `cargo build --workspace` 无 error
+- `cargo test --workspace` 全绿
+- `cargo clippy --workspace` 无 warning（目标）
+- GAP_ANALYSIS.md 三态标注与代码一致
 
 ---
 

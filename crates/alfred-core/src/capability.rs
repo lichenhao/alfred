@@ -19,6 +19,7 @@ use crate::permission::{PermissionEngine, PermissionMode};
 use crate::sandbox::SandboxEngine;
 use crate::session::SessionHandle;
 use crate::shell::Shell;
+use crate::trace::{EventSink, NoopEventSink};
 use crate::ui::UiSink;
 use crate::verification::{NoopVerificationEngine, VerificationEngine};
 
@@ -40,6 +41,7 @@ pub struct Capabilities {
     pub compactor: Arc<dyn Compactor>,
     pub config: Arc<dyn ConfigSource>,
     pub cancel: CancellationToken,
+    pub event_sink: Arc<dyn EventSink>,
 }
 
 impl Capabilities {
@@ -68,6 +70,7 @@ impl Capabilities {
             compactor: Arc::new(NoopCompactor),
             config,
             cancel: CancellationToken::new(),
+            event_sink: Arc::new(NoopEventSink::new()),
         }
     }
 
@@ -89,6 +92,7 @@ impl Capabilities {
             compactor: self.compactor.clone(),
             config: self.config.clone(),
             cancel: self.cancel.clone(),
+            event_sink: self.event_sink.clone(),
         }
     }
 }

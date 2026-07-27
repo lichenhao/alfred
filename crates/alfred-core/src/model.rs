@@ -61,8 +61,18 @@ impl ModelCatalog {
     }
 
     /// 从 provider /v1/models 端点动态探测并更新
-    pub async fn refresh_from_provider(&self, _provider: &dyn Provider) -> Result<(), String> {
-        // TODO: Wave 3 实现（调用 provider.models() 并合并）
+    pub async fn refresh_from_provider(&self, provider: &dyn Provider) -> Result<(), String> {
+        let provider_models = provider.models();
+        let mut catalog = self.models.write();
+        for pm in provider_models {
+            // 合并：如果 catalog 中已有同 id，更新；否则插入
+            if let Some(existing) = catalog.iter_mut().find(|m| m.id == pm.id) {
+                *existing = pm.clone();
+            } else {
+                catalog.push(pm.clone());
+            }
+        }
+        tracing::info!("refreshed catalog from provider: {} models", provider_models.len());
         Ok(())
     }
 }
@@ -186,7 +196,7 @@ impl ModelRouter {
                 }
             }
             ComplexityAssessor::LlmPrejudge { .. } => {
-                // TODO: Wave 3 实现（额外 1 次 cheap LLM call）
+                // TODO(占位): 见 issues/P-05（assess_complexity 为同步方法，LlmPrejudge 需 async 重构）
                 Complexity::Moderate
             }
         }

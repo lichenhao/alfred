@@ -1,6 +1,6 @@
-﻿//! alfred-memory — 三通道记忆引擎（in-memory MVP）
+//! alfred-memory — 三通道记忆引擎（内存版，测试用）
 //!
-//! Wave 2 B3 交付：内存 HashMap 实现，不依赖 rusqlite（Wave 3 才加持久化）。
+//! 内存 HashMap 实现，SQLite 持久化见 `sqlite` 模块。
 //!
 //! 三通道：
 //! - 通道 A：项目记忆（load_project_memory 从 CLAUDE.md 加载）
@@ -9,6 +9,8 @@
 //!
 //! 另含任务 DAG（task_frontier / task_update / task_commit_dag）与文档导出
 //!（export_docs / export_dag，GraphViz DOT）。
+
+mod sqlite;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -23,6 +25,8 @@ use alfred_proto::{
     MemoryId, MemoryKind, MemoryRelation, ProposedPlan, RecallScope, ScoredEntity, TaskId, TaskNode, TaskStatus,
     EntityKind,
 };
+
+pub use sqlite::SqliteMemoryEngine;
 
 // ═══════════════════════════════════════════════════════════════
 // 内部数据结构
@@ -41,17 +45,17 @@ struct StoredDag {
 
 /// KG 内部实体记录（含被引用计数 / 时间戳用于 score 衰减）
 #[derive(Debug, Clone)]
-struct StoredEntity {
-    entity: MemoryEntity,
-    created_at: chrono::DateTime<chrono::Utc>,
-    hit_count: u32,
+pub(crate) struct StoredEntity {
+    pub entity: MemoryEntity,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub hit_count: u32,
 }
 
 // ═══════════════════════════════════════════════════════════════
 // InMemoryMemoryEngine
 // ═══════════════════════════════════════════════════════════════
 
-/// 内存版记忆引擎（Wave 2 MVP，无持久化）。
+/// 内存版记忆引擎（测试用，见 issues/P-02）。
 ///
 /// 线程安全：内部所有字段使用 `parking_lot::RwLock` 保护。
 pub struct InMemoryMemoryEngine {
@@ -82,70 +86,70 @@ impl InMemoryMemoryEngine {
             task_index: RwLock::new(HashMap::new()),
         }
     }
+}
 
-    /// 简单关键词分词（小写、按非字母数字切分）
-    fn tokenize(query: &str) -> Vec<String> {
-        query
-            .to_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .collect()
-    }
+/// 简单关键词分词（小写、按非字母数字切分）
+pub(crate) fn tokenize(query: &str) -> Vec<String> {
+    query
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
 
-    /// 计算自管记忆条目的匹配分数（0.0..=1.0）
-    fn score_entry(query_tokens: &[String], entry: &MemoryEntry) -> f32 {
-        if query_tokens.is_empty() {
-            return 1.0;
-        }
-        let content_lower = entry.content.to_lowercase();
-        let mut hits = 0usize;
-        for tok in query_tokens {
-            if content_lower.contains(tok) {
-                hits += 1;
-            }
-        }
-        hits as f32 / query_tokens.len() as f32
+/// 计算自管记忆条目的匹配分数（0.0..=1.0）
+pub(crate) fn score_entry_impl(query_tokens: &[String], entry: &MemoryEntry) -> f32 {
+    if query_tokens.is_empty() {
+        return 1.0;
     }
+    let content_lower = entry.content.to_lowercase();
+    let mut hits = 0usize;
+    for tok in query_tokens {
+        if content_lower.contains(tok) {
+            hits += 1;
+        }
+    }
+    hits as f32 / query_tokens.len() as f32
+}
 
-    /// 计算 KG 实体匹配分数 + 衰减
-    fn score_entity(
-        query_tokens: &[String],
-        stored: &StoredEntity,
-        scope: &RecallScope,
-    ) -> f32 {
-        if query_tokens.is_empty() {
-            return 1.0;
-        }
-        let content_lower = stored.entity.content.to_lowercase();
-        let mut hits = 0usize;
-        for tok in query_tokens {
-            if content_lower.contains(tok) {
-                hits += 1;
-            }
-        }
-        let raw = hits as f32 / query_tokens.len() as f32;
-        if raw == 0.0 {
-            return 0.0;
-        }
-        // 时间衰减：每命中一次 +hit_count 提升，时间越久越衰减
-        let age_secs = chrono::Utc::now()
-            .signed_duration_since(stored.created_at)
-            .num_seconds()
-            .max(0) as f32;
-        let decay = scope.decay_factor.powf(age_secs / 3600.0); // 每小时衰减一次
-        let boost = 1.0 + 0.05 * stored.hit_count as f32;
-        (raw * decay * boost).clamp(0.0, 1.0)
+/// 计算 KG 实体匹配分数 + 衰减
+pub(crate) fn score_entity_impl(
+    query_tokens: &[String],
+    stored: &StoredEntity,
+    scope: &RecallScope,
+) -> f32 {
+    if query_tokens.is_empty() {
+        return 1.0;
     }
+    let content_lower = stored.entity.content.to_lowercase();
+    let mut hits = 0usize;
+    for tok in query_tokens {
+        if content_lower.contains(tok) {
+            hits += 1;
+        }
+    }
+    let raw = hits as f32 / query_tokens.len() as f32;
+    if raw == 0.0 {
+        return 0.0;
+    }
+    // 时间衰减：每命中一次 +hit_count 提升，时间越久越衰减
+    let age_secs = chrono::Utc::now()
+        .signed_duration_since(stored.created_at)
+        .num_seconds()
+        .max(0) as f32;
+    let decay = scope.decay_factor.powf(age_secs / 3600.0); // 每小时衰减一次
+    let boost = 1.0 + 0.05 * stored.hit_count as f32;
+    (raw * decay * boost).clamp(0.0, 1.0)
+}
 
-    /// 收集与某实体相关的所有关系
-    fn relations_for(entity_id: &str, relations: &[MemoryRelation]) -> Vec<MemoryRelation> {
-        relations
-            .iter()
-            .filter(|r| r.from == entity_id || r.to == entity_id)
-            .cloned()
-            .collect()
-    }
+/// 收集与某实体相关的所有关系
+pub(crate) fn relations_for_impl(entity_id: &str, relations: &[MemoryRelation]) -> Vec<MemoryRelation> {
+    relations
+        .iter()
+        .filter(|r| r.from == entity_id || r.to == entity_id)
+        .cloned()
+        .collect()
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -193,11 +197,11 @@ impl MemoryEngine for InMemoryMemoryEngine {
         query: &str,
         scope: &RecallScope,
     ) -> Result<Vec<MemoryEntry>, MemoryError> {
-        let tokens = Self::tokenize(query);
+        let tokens = tokenize(query);
         let mem = self.auto_mem.read();
         let mut scored: Vec<(f32, MemoryEntry)> = mem
             .values()
-            .map(|e| (Self::score_entry(&tokens, e), e.clone()))
+            .map(|e| (score_entry_impl(&tokens, e), e.clone()))
             .filter(|(s, _)| *s >= scope.min_score)
             .collect();
         // 降序按分数
@@ -216,7 +220,7 @@ impl MemoryEngine for InMemoryMemoryEngine {
     // ── 通道 C：图记忆 ─────────────────────────────────────────
 
     async fn kg_query(&self, q: &KgQuery) -> Result<KgResult, MemoryError> {
-        let tokens = Self::tokenize(&q.query);
+        let tokens = tokenize(&q.query);
         let entities = self.entities.read();
         let relations = self.relations.read();
         let mut scored: Vec<ScoredEntity> = entities
@@ -228,8 +232,8 @@ impl MemoryEngine for InMemoryMemoryEngine {
                     .unwrap_or(true)
             })
             .map(|s| {
-                let score = Self::score_entity(&tokens, s, &q.scope);
-                let matched = Self::relations_for(&s.entity.id, &relations);
+                let score = score_entity_impl(&tokens, s, &q.scope);
+                let matched = relations_for_impl(&s.entity.id, &relations);
                 ScoredEntity {
                     entity: s.entity.clone(),
                     score,
@@ -283,14 +287,14 @@ impl MemoryEngine for InMemoryMemoryEngine {
         query: &str,
         scope: &RecallScope,
     ) -> Result<Vec<ScoredEntity>, MemoryError> {
-        let tokens = Self::tokenize(query);
+        let tokens = tokenize(query);
         let entities = self.entities.read();
         let relations = self.relations.read();
         let mut scored: Vec<ScoredEntity> = entities
             .values()
             .map(|s| {
-                let score = Self::score_entity(&tokens, s, scope);
-                let matched = Self::relations_for(&s.entity.id, &relations);
+                let score = score_entity_impl(&tokens, s, scope);
+                let matched = relations_for_impl(&s.entity.id, &relations);
                 ScoredEntity {
                     entity: s.entity.clone(),
                     score,
@@ -620,7 +624,7 @@ impl MemoryEngine for InMemoryMemoryEngine {
 
 /// 简单 Markdown 段落解析：每个 `#`/`##`/`###` 标题切一段。
 /// 无标题的内容归入 "Overview"。
-fn parse_markdown_sections(body: &str, source: &str) -> Vec<DocSection> {
+pub(crate) fn parse_markdown_sections(body: &str, source: &str) -> Vec<DocSection> {
     let mut sections = Vec::new();
     let mut current_heading: Option<String> = None;
     let mut current_body = String::new();
@@ -1053,5 +1057,98 @@ mod tests {
         let scope = scope(0.0, 10);
         let ids = eng.distill(&[], &scope).await.unwrap();
         assert_eq!(ids.len(), 0);
+    }
+
+    // ── SqliteMemoryEngine 测试 ──────────────────────────────
+
+    #[tokio::test]
+    async fn sqlite_store_and_recall_auto() {
+        let eng = SqliteMemoryEngine::in_memory().unwrap();
+        let entry = MemoryEntry {
+            id: MemoryId::new(),
+            kind: MemoryKind::Decision,
+            content: "use SQLite for persistence".to_string(),
+            source_session: SessionId::new(),
+            confidence: 0.9,
+            created_at: chrono::Utc::now(),
+        };
+        eng.store_auto(entry).await.unwrap();
+
+        let scope = scope(0.0, 10);
+        let results = eng.recall_auto("SQLite persistence", &scope).await.unwrap();
+        assert!(!results.is_empty());
+        assert!(results[0].content.contains("SQLite"));
+    }
+
+    #[tokio::test]
+    async fn sqlite_kg_upsert_and_recall() {
+        let eng = SqliteMemoryEngine::in_memory().unwrap();
+        let entity = MemoryEntity {
+            id: "test-entity-1".to_string(),
+            kind: EntityKind::Decision,
+            content: "adopted tree-sitter for parsing".to_string(),
+            metadata: serde_json::json!({}),
+        };
+        eng.kg_upsert(entity, vec![]).await.unwrap();
+
+        let scope = scope(0.0, 10);
+        let results = eng.kg_scoped_recall("tree-sitter parsing", &scope).await.unwrap();
+        assert!(!results.is_empty());
+        assert!(results[0].entity.content.contains("tree-sitter"));
+    }
+
+    #[tokio::test]
+    async fn sqlite_task_dag_commit_and_frontier() {
+        let eng = SqliteMemoryEngine::in_memory().unwrap();
+        let plan = ProposedPlan {
+            title: "test plan".to_string(),
+            steps: vec![
+                alfred_proto::PlanStep { text: "step 1".to_string(), deps: vec![] },
+                alfred_proto::PlanStep { text: "step 2".to_string(), deps: vec![0] },
+            ],
+            truncated: false,
+        };
+        let committed = eng.task_commit_dag(&plan).await.unwrap();
+        assert_eq!(committed.steps_committed, 2);
+
+        let frontier = eng.task_frontier(&committed.dag_id).await.unwrap();
+        assert_eq!(frontier.len(), 1); // 只有 step 0 是 Ready
+        assert!(frontier[0].deps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sqlite_task_update() {
+        let eng = SqliteMemoryEngine::in_memory().unwrap();
+        let plan = ProposedPlan {
+            title: "test".to_string(),
+            steps: vec![alfred_proto::PlanStep { text: "only step".to_string(), deps: vec![] }],
+            truncated: false,
+        };
+        let committed = eng.task_commit_dag(&plan).await.unwrap();
+        let frontier = eng.task_frontier(&committed.dag_id).await.unwrap();
+        let task_id = &frontier[0].id;
+
+        eng.task_update(task_id, TaskStatus::Done).await.unwrap();
+
+        let frontier_after = eng.task_frontier(&committed.dag_id).await.unwrap();
+        assert!(frontier_after.is_empty()); // Done 的不在 frontier
+    }
+
+    #[tokio::test]
+    async fn sqlite_export_dag() {
+        let eng = SqliteMemoryEngine::in_memory().unwrap();
+        let plan = ProposedPlan {
+            title: "export test".to_string(),
+            steps: vec![
+                alfred_proto::PlanStep { text: "first".to_string(), deps: vec![] },
+                alfred_proto::PlanStep { text: "second".to_string(), deps: vec![0] },
+            ],
+            truncated: false,
+        };
+        let committed = eng.task_commit_dag(&plan).await.unwrap();
+        let dot = eng.export_dag(&committed.dag_id).await.unwrap();
+        assert!(dot.contains("digraph plan"));
+        assert!(dot.contains("first"));
+        assert!(dot.contains("second"));
     }
 }

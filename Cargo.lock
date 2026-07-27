@@ -24,6 +24,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "alfred-blackbox"
+version = "0.1.0"
+dependencies = [
+ "alfred-core",
+ "alfred-infra",
+ "alfred-memory",
+ "alfred-perception",
+ "alfred-permission",
+ "alfred-proto",
+ "alfred-sandbox",
+ "alfred-swarm",
+ "alfred-tools",
+ "alfred-verification",
+ "async-trait",
+ "chrono",
+ "futures",
+ "parking_lot",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "alfred-cli"
 version = "0.1.0"
 dependencies = [
@@ -146,6 +170,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "parking_lot",
+ "rusqlite",
  "serde",
  "serde_json",
  "thiserror 2.0.19",
@@ -159,10 +184,13 @@ name = "alfred-perception"
 version = "0.1.0"
 dependencies = [
  "alfred-core",
+ "alfred-infra",
  "alfred-proto",
  "async-trait",
+ "chrono",
  "parking_lot",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -170,6 +198,8 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "tree-sitter",
+ "tree-sitter-rust",
 ]
 
 [[package]]
@@ -254,6 +284,7 @@ dependencies = [
  "alfred-proto",
  "alfred-swarm",
  "alfred-tools",
+ "async-stream",
  "async-trait",
  "axum",
  "chrono",
@@ -325,6 +356,7 @@ dependencies = [
  "alfred-core",
  "alfred-proto",
  "async-trait",
+ "futures",
  "parking_lot",
  "serde",
  "serde_json",
@@ -2333,6 +2365,7 @@ version = "1.0.151"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
 dependencies = [
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -2457,6 +2490,12 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b2231b7c3057d5e4ad0156fb3dc807d900806020c5ffa3ee6ff2c8c76fb8520"
 
 [[package]]
 name = "strsim"
@@ -2864,6 +2903,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
+]
+
+[[package]]
+name = "tree-sitter"
+version = "0.25.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78f873475d258561b06f1c595d93308a7ed124d9977cb26b148c2084a4a3cc87"
+dependencies = [
+ "cc",
+ "regex",
+ "regex-syntax",
+ "serde_json",
+ "streaming-iterator",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-language"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009994f150cc0cd50ff54917d5bc8bffe8cad10ca10d81c34da2ec421ae61782"
+
+[[package]]
+name = "tree-sitter-rust"
+version = "0.23.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca8ccb3e3a3495c8a943f6c3fd24c3804c471fd7f4f16087623c7fa4c0068e8a"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
 ]
 
 [[package]]

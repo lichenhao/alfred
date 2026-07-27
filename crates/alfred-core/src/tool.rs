@@ -61,17 +61,23 @@ pub enum ToolUpdate {
 /// 工具注册表
 pub struct ToolRegistry {
     tools: RwLock<HashMap<String, Arc<dyn Tool>>>,
+    /// 仅定义（无实例）的工具——通过 proto ToolUpdate::Add 注册
+    /// 这些工具会出现在 list() 中但无法执行（get() 返回 None）
+    defs_only: RwLock<HashMap<String, ToolDefinition>>,
 }
 
 impl ToolRegistry {
     pub fn new() -> Self {
         Self {
             tools: RwLock::new(HashMap::new()),
+            defs_only: RwLock::new(HashMap::new()),
         }
     }
 
     pub fn register(&self, name: &str, tool: Arc<dyn Tool>) {
         self.tools.write().insert(name.to_string(), tool);
+        // 注册实例后清除 defs_only 中的占位
+        self.defs_only.write().remove(name);
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
@@ -79,11 +85,11 @@ impl ToolRegistry {
     }
 
     pub fn list(&self) -> Vec<ToolDefinition> {
-        self.tools
-            .read()
-            .values()
-            .map(|t| t.def().clone())
-            .collect()
+        let tools = self.tools.read();
+        let defs_only = self.defs_only.read();
+        let mut result: Vec<ToolDefinition> = tools.values().map(|t| t.def().clone()).collect();
+        result.extend(defs_only.values().cloned());
+        result
     }
 
     /// 在 inter-turn gap 统一应用 pending tool_updates（无并发竞态）
@@ -91,15 +97,23 @@ impl ToolRegistry {
     /// 完整 tool 注册需要通过 register() 方法。
     pub fn apply_updates(&self, updates: Vec<alfred_proto::ToolUpdate>) {
         let mut tools = self.tools.write();
+        let mut defs_only = self.defs_only.write();
         for update in updates {
             match update {
-                alfred_proto::ToolUpdate::Add { name, .. } => {
-                    // proto 版无 tool 实例——需要通过外部机制注册
-                    // 这里仅记录名称，实际注册走 register()
-                    tracing::warn!("ToolUpdate::Add for '{name}' received but no tool instance (proto version); use ToolRegistry::register() instead");
+                alfred_proto::ToolUpdate::Add { name, def, .. } => {
+                    // proto 版无 tool 实例——存储 def 使其出现在 list() 中
+                    // 实际 tool 实例注册需通过 register() 方法
+                    if !tools.contains_key(&name) {
+                        defs_only.insert(name.clone(), def.clone());
+                        tracing::info!(
+                            name = %name,
+                            "ToolUpdate::Add registered def-only (no tool instance); use register() for execution"
+                        );
+                    }
                 }
                 alfred_proto::ToolUpdate::Remove(name) => {
                     tools.remove(&name);
+                    defs_only.remove(&name);
                 }
             }
         }
@@ -124,5 +138,50 @@ impl ToolRegistry {
 impl Default for ToolRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_def(name: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.to_string(),
+            description: "test".to_string(),
+            input_schema: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn test_apply_updates_add_def_only() {
+        let reg = ToolRegistry::new();
+        let def = make_def("dynamic_tool");
+        let updates = vec![alfred_proto::ToolUpdate::Add {
+            name: "dynamic_tool".to_string(),
+            def: def.clone(),
+        }];
+        reg.apply_updates(updates);
+
+        // def 应出现在 list() 中
+        let list = reg.list();
+        assert!(list.iter().any(|d| d.name == "dynamic_tool"), "def-only tool missing from list");
+
+        // get() 返回 None（无实例）
+        assert!(reg.get("dynamic_tool").is_none(), "def-only tool should not have instance");
+    }
+
+    #[test]
+    fn test_apply_updates_remove() {
+        let reg = ToolRegistry::new();
+        let def = make_def("temp_tool");
+        reg.apply_updates(vec![alfred_proto::ToolUpdate::Add {
+            name: "temp_tool".to_string(),
+            def: def.clone(),
+        }]);
+        assert!(reg.list().iter().any(|d| d.name == "temp_tool"));
+
+        reg.apply_updates(vec![alfred_proto::ToolUpdate::Remove("temp_tool".to_string())]);
+        assert!(!reg.list().iter().any(|d| d.name == "temp_tool"));
     }
 }

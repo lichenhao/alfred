@@ -2,6 +2,8 @@
 //!
 //! system prompt 的唯一权威来源是 PromptRegistry。
 
+pub mod sections;
+
 use std::collections::{HashMap, HashSet};
 
 use parking_lot::RwLock;
@@ -36,6 +38,11 @@ impl PromptRegistry {
 
     pub fn register(&self, section: Box<dyn PromptSection>) {
         self.sections.write().push(section);
+    }
+
+    /// 获取所有已注册 section 的名称（用于测试/诊断）
+    pub fn section_names(&self) -> Vec<String> {
+        self.sections.read().iter().map(|s| s.name().to_string()).collect()
     }
 
     /// 渲染完整 system prompt

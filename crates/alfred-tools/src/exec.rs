@@ -58,7 +58,7 @@ impl Tool for BashTool {
             .ok_or_else(|| ToolError::InvalidInput("missing command".to_string()))?
             .to_string();
 
-        // 解析命令为 CommandSpec（简化：用 sh -c）
+        // 解析命令为 CommandSpec（TODO(简化): 见 issues/P-08，用 sh -c）
         let spec = CommandSpec {
             program: "sh".to_string(),
             args: vec!["-c".to_string(), command.clone()],
@@ -224,7 +224,7 @@ impl Tool for TaskTool {
         &self.def
     }
 
-    async fn call(&self, input: ToolInput, _caps: &alfred_core::Capabilities) -> Result<ToolResult, ToolError> {
+    async fn call(&self, input: ToolInput, caps: &alfred_core::Capabilities) -> Result<ToolResult, ToolError> {
         let action = input.input.get("action")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidInput("missing action".to_string()))?;
@@ -234,20 +234,98 @@ impl Tool for TaskTool {
                 let subject = input.input.get("subject")
                     .and_then(|v| v.as_str())
                     .unwrap_or("untitled");
-                format!("task created: {} (id: {})", subject, uuid::Uuid::new_v4())
+                let description = input.input.get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                // 通过 TaskDAG 提交单步计划
+                let plan = alfred_proto::ProposedPlan {
+                    title: subject.to_string(),
+                    steps: vec![alfred_proto::PlanStep {
+                        text: if description.is_empty() {
+                            subject.to_string()
+                        } else {
+                            format!("{}\n{}", subject, description)
+                        },
+                        deps: vec![],
+                    }],
+                    truncated: false,
+                };
+                match caps.memory.task_commit_dag(&plan).await {
+                    Ok(committed) => {
+                        format!("task created: {} (dag_id: {}, root_task: {})",
+                            subject, committed.dag_id.as_str(), committed.root_task_id.as_str())
+                    }
+                    Err(e) => {
+                        return Ok(ToolResult {
+                            tool_use_id: input.tool_use_id,
+                            content: vec![ContentBlock::Text(format!("task create failed: {:?}", e))],
+                            is_error: true,
+                            tool_updates: vec![],
+                            metadata: None,
+                        });
+                    }
+                }
             }
-            "list" => "tasks listed (placeholder)".to_string(),
+            "list" => {
+                // 列出当前 session 的所有 DAG frontier
+                let dag_id = input.input.get("dag_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| alfred_proto::DagId(s.to_string()))
+                    .unwrap_or_else(alfred_proto::DagId::new);
+                match caps.memory.task_frontier(&dag_id).await {
+                    Ok(tasks) if tasks.is_empty() => {
+                        format!("no tasks in dag {}", dag_id.as_str())
+                    }
+                    Ok(tasks) => {
+                        let mut lines = format!("tasks in dag {} ({}):", dag_id.as_str(), tasks.len());
+                        for t in &tasks {
+                            lines.push_str(&format!("\n  - [{}] step={} status={:?}",
+                                t.id.as_str(), t.step_index, t.status));
+                        }
+                        lines
+                    }
+                    Err(e) => format!("task list failed: {:?}", e),
+                }
+            }
             "update" => {
                 let task_id = input.input.get("task_id")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                format!("task {} updated", task_id)
+                    .ok_or_else(|| ToolError::InvalidInput("missing task_id".to_string()))?;
+                let status_str = input.input.get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("completed");
+                let status = match status_str {
+                    "pending" => alfred_proto::TaskStatus::Pending,
+                    "in_progress" => alfred_proto::TaskStatus::Running,
+                    "completed" => alfred_proto::TaskStatus::Done,
+                    "deleted" => alfred_proto::TaskStatus::Skipped,
+                    _ => return Err(ToolError::InvalidInput(format!("unknown status: {}", status_str))),
+                };
+                match caps.memory.task_update(&alfred_proto::TaskId(task_id.to_string()), status).await {
+                    Ok(()) => format!("task {} updated to {:?}", task_id, status),
+                    Err(e) => format!("task update failed: {:?}", e),
+                }
             }
             "get" => {
                 let task_id = input.input.get("task_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
-                format!("task {} details", task_id)
+                // TaskDAG 没有 get_task 单点查询，用 frontier 列表过滤
+                let dag_id = input.input.get("dag_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| alfred_proto::DagId(s.to_string()))
+                    .unwrap_or_else(alfred_proto::DagId::new);
+                match caps.memory.task_frontier(&dag_id).await {
+                    Ok(tasks) => {
+                        if let Some(t) = tasks.iter().find(|t| t.id.as_str() == task_id) {
+                            format!("task {}: step={}, status={:?}, deps={:?}",
+                                task_id, t.step_index, t.status, t.deps)
+                        } else {
+                            format!("task {} not found in dag {}", task_id, dag_id.as_str())
+                        }
+                    }
+                    Err(e) => format!("task get failed: {:?}", e),
+                }
             }
             _ => return Err(ToolError::InvalidInput(format!("unknown action: {}", action))),
         };

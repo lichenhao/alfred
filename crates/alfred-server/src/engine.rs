@@ -14,7 +14,8 @@ use alfred_proto::{
     AgentEvent, Message, Role, ContentBlock, SessionConfig, SessionId, Usage,
 };
 
-use crate::session_mgr::SessionChannel;
+use crate::session_mgr::{SessionChannel, SessionManager};
+use crate::ui_sink::ServerUiSink;
 
 /// 引擎模板（server 级共享）
 pub struct EngineHandle {
@@ -30,6 +31,8 @@ impl EngineHandle {
     /// 调用方负责消费流（用于 SSE 响应）
     pub fn start_run(
         &self,
+        session_mgr: Arc<SessionManager>,
+        tenant_id: String,
         session_id: SessionId,
         channel: Arc<SessionChannel>,
         user_message: String,
@@ -38,7 +41,7 @@ impl EngineHandle {
 
         // 构建 Session
         let sess = Arc::new(RwLock::new(Session {
-            id: session_id,
+            id: session_id.clone(),
             conversation: Conversation {
                 messages: vec![Message {
                     role: Role::User,
@@ -70,10 +73,13 @@ impl EngineHandle {
             updated_at: chrono::Utc::now(),
         }));
 
-        // 构建 UiSink（转发事件到 SessionChannel + 处理交互）
-        let ui: Arc<dyn UiSink> = Arc::new(ChannelUiSink {
-            event_tx: channel.event_tx.clone(),
-        });
+        // 构建 UiSink：使用 ServerUiSink（真实 SSE + oneshot + 超时）
+        let ui: Arc<dyn UiSink> = Arc::new(ServerUiSink::new(
+            session_mgr,
+            tenant_id,
+            session_id,
+            channel.event_tx.clone(),
+        ));
 
         // clone caps for spawn
         let caps = self.caps_template.clone_for_spawn();
@@ -83,44 +89,6 @@ impl EngineHandle {
             caps, ui, self.router.clone(),
             LoopOptions::with_defaults(),
         )
-    }
-}
-
-/// ChannelUiSink — 转发 UiSink 调用到 event channel
-struct ChannelUiSink {
-    event_tx: tokio::sync::mpsc::Sender<AgentEvent>,
-}
-
-#[async_trait::async_trait]
-impl UiSink for ChannelUiSink {
-    async fn emit(&self, event: &AgentEvent) {
-        let _ = self.event_tx.send(event.clone()).await;
-    }
-
-    async fn interact(&self, req: &alfred_proto::UiRequest) -> alfred_proto::UiResponse {
-        // server 模式：默认允许/接受
-        match req {
-            alfred_proto::UiRequest::PermissionAsk(_) => {
-                alfred_proto::UiResponse::Permission(alfred_proto::PermissionResponse {
-                    action: alfred_proto::PermissionAction::AllowOnce,
-                    remember: false,
-                })
-            }
-            alfred_proto::UiRequest::VerificationPrompt(_) => {
-                alfred_proto::UiResponse::Verification(alfred_proto::VerificationResponse {
-                    action: alfred_proto::VerificationAction::Accept,
-                })
-            }
-            alfred_proto::UiRequest::PlanApproval(_) => {
-                alfred_proto::UiResponse::PlanApproval(alfred_proto::PlanApprovalResponse {
-                    action: alfred_proto::PlanAction::Approve,
-                    modified_plan: None,
-                })
-            }
-            _ => alfred_proto::UiResponse::Cancelled {
-                reason: alfred_proto::CancelReason::UserCancelled,
-            },
-        }
     }
 }
 

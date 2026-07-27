@@ -26,6 +26,7 @@ async-trait = { workspace = true }
 futures = { workspace = true }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-stream = { version = "0.1" }
+async-stream = "0.3"
 
 [dev-dependencies]
 tower = { workspace = true }

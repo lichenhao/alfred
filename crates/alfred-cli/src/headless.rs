@@ -299,10 +299,7 @@ pub async fn run_server(port: u16) -> Result<()> {
     use std::sync::Arc;
     use alfred_server::{create_router, SessionManager, EngineHandle};
 
-    let state = alfred_server::AppState {
-        session_mgr: Arc::new(SessionManager::new()),
-        engine: Arc::new(EngineHandle::new_mock()),
-    };
+    let state = alfred_server::AppState::new_mock();
     let router = create_router(state);
 
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
