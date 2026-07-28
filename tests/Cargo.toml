@@ -53,3 +53,19 @@ path = "server_ext_tests.rs"
 [[test]]
 name = "edge_cases"
 path = "edge_case_tests.rs"
+
+[[test]]
+name = "trace_verification"
+path = "trace_verification_tests.rs"
+
+[[test]]
+name = "hook_verification"
+path = "hook_verification_tests.rs"
+
+[[test]]
+name = "fuse_verification"
+path = "fuse_verification_tests.rs"
+
+[[test]]
+name = "bash_verification"
+path = "bash_verification_tests.rs"

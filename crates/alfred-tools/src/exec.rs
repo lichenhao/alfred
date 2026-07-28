@@ -58,10 +58,17 @@ impl Tool for BashTool {
             .ok_or_else(|| ToolError::InvalidInput("missing command".to_string()))?
             .to_string();
 
-        // 解析命令为 CommandSpec（TODO(简化): 见 issues/P-08，用 sh -c）
-        let spec = CommandSpec {
-            program: "sh".to_string(),
-            args: vec!["-c".to_string(), command.clone()],
+        // 解析命令为 CommandSpec（平台兼容：Windows 用 cmd /C，Unix 用 sh -c）
+        let spec = if cfg!(windows) {
+            CommandSpec {
+                program: "cmd".to_string(),
+                args: vec!["/C".to_string(), command.clone()],
+            }
+        } else {
+            CommandSpec {
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), command.clone()],
+            }
         };
 
         // sandbox 验证命令

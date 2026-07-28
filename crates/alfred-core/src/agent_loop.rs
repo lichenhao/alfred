@@ -27,6 +27,7 @@ use crate::prompt::{PromptCtx, PromptRegistry};
 use crate::provider::Provider;
 use crate::session::{Conversation, Session};
 use crate::tool::ToolRegistry;
+use crate::hook::{HookOutcome, StopOutcome};
 use alfred_proto::ProviderContent;
 use crate::ui::UiSink;
 use crate::memory as alfred_core_memory;
@@ -414,6 +415,7 @@ impl LoopEngine {
             });
             return true;
         }
+        // zero-gain 检查在 dispatch_tools 中按工具结果 hash 进行（此处无工具结果上下文）
         false
     }
 
@@ -558,6 +560,28 @@ impl LoopEngine {
 
     /// 处理 stop reason → 决定下一步动作
     async fn handle_stop(&mut self, stop_reason: StopReason) -> StopAction {
+        // on_stop hook（best-effort，不阻塞状态机）
+        let hooks = self.caps.hooks.hooks();
+        for hook in &hooks {
+            match hook.on_stop(&stop_reason, &self.caps).await {
+                Ok(StopOutcome::Block(reason)) => {
+                    let _ = self.emit(AgentEvent::Error {
+                        class: ErrorClass::Irreversible,
+                        message: format!("stopped by hook: {reason}"),
+                        context: serde_json::json!({"stop_reason": format!("{:?}", stop_reason)}),
+                    });
+                    return StopAction::Done;
+                }
+                Ok(StopOutcome::ForceContinue) => {
+                    return StopAction::Continue;
+                }
+                Ok(StopOutcome::Allow) => {}
+                Err(_) => {}
+            }
+        }
+        self.trace_event("HookOnStop", crate::trace::EventSource::AgentLoop,
+            serde_json::json!({"stop_reason": format!("{:?}", stop_reason)}));
+
         match stop_reason {
             StopReason::EndTurn => {
                 // 不直接 Done——检查是否有 pending tool_use（不信任 stop_reason）
@@ -791,7 +815,7 @@ impl LoopEngine {
 
         // Phase 2: 分区执行
         let mut safe_futures: Vec<tokio::task::JoinHandle<(String, Result<alfred_proto::ToolResult, alfred_proto::ToolError>)>> = Vec::new();
-        let mut unsafe_calls: Vec<(String, alfred_proto::ToolInput, Arc<dyn crate::tool::Tool>)> = Vec::new();
+        let mut unsafe_calls: Vec<(String, alfred_proto::ToolInput, Arc<dyn crate::tool::Tool>, alfred_proto::ToolCall)> = Vec::new();
 
         for (tc, input, tool) in approved {
             if tool.is_concurrency_safe() {
@@ -817,23 +841,83 @@ impl LoopEngine {
                     memory, perception, verification, mcp, hooks, compactor, config, cancel, event_sink,
                 };
                 let id = tc.id.clone();
+                let tc_for_hook = tc.clone();
+                let hooks = self.caps.hooks.clone();
                 safe_futures.push(tokio::spawn(async move {
+                    // before_tool_call hook (in spawn context)
+                    let mut tc_mut = tc_for_hook.clone();
+                    for hook in hooks.hooks() {
+                        let _ = hook.before_tool_call(&mut tc_mut, &caps).await;
+                    }
                     let result = tool_clone.call(input, &caps).await;
-                    (id, result)
+                    // after_tool_call hook (in spawn context)
+                    if let Ok(mut res) = result {
+                        for hook in hooks.hooks() {
+                            let _ = hook.after_tool_call(&tc_for_hook, &mut res, &caps).await;
+                        }
+                        (id, Ok(res))
+                    } else {
+                        (id, result)
+                    }
                 }));
             } else {
                 // unsafe → 串行
-                unsafe_calls.push((tc.id, input, tool));
+                unsafe_calls.push((tc.id.clone(), input, tool, tc));
             }
         }
 
         // Phase 2a: 串行执行 unsafe 工具
-        for (id, input, tool) in unsafe_calls {
+        for (id, input, tool, tc) in unsafe_calls {
+            // before_tool_call hook
+            let mut tc_mut = tc.clone();
+            for hook in self.caps.hooks.hooks() {
+                match hook.before_tool_call(&mut tc_mut, &self.caps).await {
+                    Ok(HookOutcome::Cancel) | Ok(HookOutcome::Skip) => {
+                        let result = alfred_proto::ToolResult {
+                            tool_use_id: id.clone(),
+                            content: vec![ContentBlock::Text("tool call cancelled by hook".to_string())],
+                            is_error: true,
+                            tool_updates: vec![],
+                            metadata: None,
+                        };
+                        let _ = self.emit(AgentEvent::ToolResult(result.clone()));
+                        self.append_tool_result(result);
+                        continue;
+                    }
+                    Ok(HookOutcome::Continue) | Ok(HookOutcome::Replace(_)) => {}
+                    Err(_) => {}
+                }
+            }
+            // 记录 hook trace
+            self.trace_event("HookBeforeToolCall", crate::trace::EventSource::AgentLoop,
+                serde_json::json!({"tool": tc.name, "tool_use_id": id}));
+
             match tool.call(input, &self.caps).await {
                 Ok(mut result) => {
+                    // after_tool_call hook
+                    for hook in self.caps.hooks.hooks() {
+                        let _ = hook.after_tool_call(&tc, &mut result, &self.caps).await;
+                    }
+                    self.trace_event("HookAfterToolCall", crate::trace::EventSource::AgentLoop,
+                        serde_json::json!({"tool": tc.name, "tool_use_id": id, "is_error": result.is_error}));
+
                     let updates: Vec<_> = result.tool_updates.drain(..).collect();
                     for u in updates {
                         self.pending_tool_updates.push_back(u);
+                    }
+                    // zero-gain 检查：用工具结果内容 hash（不含 tool_use_id）
+                    let result_hash = self.hash_tool_result(&result);
+                    if self.fuse_zero_gain.check(&result_hash) {
+                        self.trace_event("FuseTriggered", crate::trace::EventSource::AgentLoop,
+                            serde_json::json!({"fuse": "zero_gain", "tool": tc.name}));
+                        let _ = self.emit(AgentEvent::Error {
+                            class: ErrorClass::Irreversible,
+                            message: format!("zero information gain: same tool result repeated 3 times from tool '{}'", tc.name),
+                            context: serde_json::json!({"fuse": "zero_gain", "tool": tc.name}),
+                        });
+                        let _ = self.emit(AgentEvent::ToolResult(result.clone()));
+                        self.append_tool_result(result);
+                        return false;
                     }
                     let _ = self.emit(AgentEvent::ToolResult(result.clone()));
                     self.append_tool_result(result);
@@ -870,6 +954,20 @@ impl LoopEngine {
                     let updates: Vec<_> = result.tool_updates.drain(..).collect();
                     for u in updates {
                         self.pending_tool_updates.push_back(u);
+                    }
+                    // zero-gain 检查（并行路径）
+                    let result_hash = self.hash_tool_result(&result);
+                    if self.fuse_zero_gain.check(&result_hash) {
+                        self.trace_event("FuseTriggered", crate::trace::EventSource::AgentLoop,
+                            serde_json::json!({"fuse": "zero_gain", "tool_use_id": id}));
+                        let _ = self.emit(AgentEvent::Error {
+                            class: ErrorClass::Irreversible,
+                            message: "zero information gain: same tool result repeated 3 times".to_string(),
+                            context: serde_json::json!({"fuse": "zero_gain"}),
+                        });
+                        let _ = self.emit(AgentEvent::ToolResult(result.clone()));
+                        self.append_tool_result(result);
+                        return false;
                     }
                     let _ = self.emit(AgentEvent::ToolResult(result.clone()));
                     self.append_tool_result(result);
@@ -1024,7 +1122,31 @@ impl LoopEngine {
         let turn = self
             .turn_index
             .load(std::sync::atomic::Ordering::Relaxed);
+        let event_type = event.type_name();
         let envelope = EventEnvelope::new(event.clone(), id, turn, self.trace_id.clone());
+
+        // 写入 EventSink（全链路日志——每个 AgentEvent 都对应一条 TraceEvent）
+        let trace = crate::trace::TraceEvent {
+            trace_id: self.trace_id.clone(),
+            span_id: self.trace_id.clone(),
+            parent_span_id: None,
+            source: crate::trace::EventSource::AgentLoop.as_str().to_string(),
+            crate_name: "alfred-core".to_string(),
+            event_type: event_type.to_string(),
+            payload: serde_json::to_value(&event).unwrap_or_default(),
+            seq: id,
+        };
+        self.caps.event_sink.append(trace);
+
+        // 调用 on_event hooks（best-effort，不阻塞事件流）
+        let hooks = self.caps.hooks.hooks();
+        let caps_clone = self.caps.clone_for_spawn();
+        let event_for_hook = event.clone();
+        tokio::spawn(async move {
+            for hook in &hooks {
+                let _ = hook.on_event(&event_for_hook, &caps_clone).await;
+            }
+        });
 
         let ui = self.ui.clone();
         let payload = envelope.payload.clone();
@@ -1050,6 +1172,45 @@ impl LoopEngine {
             seq,
         };
         self.caps.event_sink.append(event);
+    }
+
+    /// 计算消息内容的 hash（用于 zero-gain 检测）
+    fn hash_message(&self, msg: &Message) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        msg.content.len().hash(&mut hasher);
+        for block in &msg.content {
+            match block {
+                ContentBlock::Text(t) => t.hash(&mut hasher),
+                ContentBlock::ToolUse { id, name, input } => {
+                    id.hash(&mut hasher);
+                    name.hash(&mut hasher);
+                    input.to_string().hash(&mut hasher);
+                }
+                ContentBlock::ToolResult { tool_use_id, content, is_error } => {
+                    tool_use_id.hash(&mut hasher);
+                    is_error.hash(&mut hasher);
+                    for c in content {
+                        if let ContentBlock::Text(t) = c { t.hash(&mut hasher); }
+                    }
+                }
+                _ => {}
+            }
+        }
+        format!("{:x}", hasher.finish())
+    }
+
+    /// 计算工具结果内容 hash（不含 tool_use_id，用于 zero-gain 检测）
+    fn hash_tool_result(&self, result: &alfred_proto::ToolResult) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        result.is_error.hash(&mut hasher);
+        for block in &result.content {
+            if let ContentBlock::Text(t) = block {
+                t.hash(&mut hasher);
+            }
+        }
+        format!("{:x}", hasher.finish())
     }
 
     fn estimate_tokens(&self) -> u32 {
