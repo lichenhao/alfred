@@ -69,3 +69,11 @@ path = "fuse_verification_tests.rs"
 [[test]]
 name = "bash_verification"
 path = "bash_verification_tests.rs"
+
+[[test]]
+name = "server_production"
+path = "server_production_tests.rs"
+
+[[test]]
+name = "tool_verification"
+path = "tool_verification_tests.rs"

@@ -15,7 +15,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_stream::StreamExt;
+use futures::StreamExt;
 use tracing::info;
 
 use alfred_proto::{AgentEvent, SessionId};
@@ -172,14 +172,31 @@ async fn send_message(
 
 /// session 事件流（SSE）
 async fn session_events(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    // TODO(简化): 见 issues/P-03（返回空流，实际从 session event channel 读取）
-    let (_, rx) = mpsc::channel::<AgentEvent>(1);
-    let stream = ReceiverStream::new(rx).map(|event| {
-        Ok::<_, std::convert::Infallible>(sse_event("event", &serde_json::to_value(&event).unwrap_or_default()))
-    });
+    let session_id = SessionId(id);
+    // 从 SessionChannel 的 broadcast 订阅事件
+    let rx = state.session_mgr.get_session("default", &session_id)
+        .map(|ch| ch.event_broadcast.subscribe());
+
+    let stream: Box<dyn futures::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>> + Unpin + Send> = match rx {
+        Some(rx) => {
+            Box::new(
+                tokio_stream::wrappers::BroadcastStream::new(rx)
+                    .filter_map(|result| async move {
+                        match result {
+                            Ok(event) => Some(Ok(sse_event("event", &serde_json::to_value(&event).unwrap_or_default()))),
+                            Err(_) => None,
+                        }
+                    })
+                    .boxed() // pin the async stream
+            )
+        }
+        None => {
+            Box::new(tokio_stream::empty::<Result<axum::response::sse::Event, std::convert::Infallible>>())
+        }
+    };
     Sse::new(stream)
 }
 
@@ -290,16 +307,39 @@ async fn continue_session(
 ) -> Json<ContinueResult> {
     let tenant = extract_tenant(&headers);
     let session_id = SessionId(id);
-    // 查找 session channel，触发 ContinueResumed 事件
-    // 注意：完整恢复需要 SessionStore load + 重建 InjectionChannels + spawn AgentLoop
-    // 这里通过 EngineHandle 重新 spawn（使用现有 channel）
     if let Some(channel) = state.session_mgr.get_session(&tenant, &session_id) {
         let _ = channel.event_tx.send(AgentEvent::ContinueResumed {
             interruption_point: "resumed".to_string(),
         }).await;
-        // spawn 续跑（使用空 user message，conversation 由 session 保持）
-        // 实际实现需要 SessionStore 持久化恢复，此处触发事件通知
-        tracing::info!(session_id = session_id.as_str(), "continue requested");
+
+        // 实际 spawn AgentLoop 续跑（用空 user message，conversation 由 session 保持）
+        let session_mgr = state.session_mgr.clone();
+        let engine = state.engine.clone();
+        let tenant_id = tenant.clone();
+        let sid = session_id.clone();
+        let channel_clone = channel.clone();
+
+        tokio::spawn(async move {
+            let stream = engine.start_run(
+                session_mgr,
+                tenant_id,
+                sid,
+                channel_clone,
+                "continue".to_string(),
+            );
+            // 消费流（SSE 事件已通过 ServerUiSink 推送）
+            futures::pin_mut!(stream);
+            while let Some(result) = stream.next().await {
+                match result {
+                    Ok(AgentEvent::Done { .. }) => break,
+                    Ok(AgentEvent::Error { .. }) => break,
+                    Err(_) => break,
+                    _ => {}
+                }
+            }
+        });
+
+        tracing::info!(session_id = session_id.as_str(), "continue spawned AgentLoop");
         Json(ContinueResult { resumed: true })
     } else {
         Json(ContinueResult { resumed: false })

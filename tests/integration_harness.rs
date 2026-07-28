@@ -535,7 +535,9 @@ pub fn register_all_tools(registry: &ToolRegistry) {
     registry.register("Glob", Arc::new(GlobTool::new()));
     registry.register("Grep", Arc::new(GrepTool::new()));
     registry.register("Bash", Arc::new(BashTool::new()));
+    registry.register("Agent", Arc::new(AgentTool::new()));
     registry.register("Task", Arc::new(TaskTool::new()));
+    registry.register("Skill", Arc::new(SkillTool::new()));
     registry.register("MemoryStore", Arc::new(MemoryStoreTool::new()));
     registry.register("AskUser", Arc::new(AskUserTool::new()));
 }

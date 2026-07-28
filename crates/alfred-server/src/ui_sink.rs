@@ -21,6 +21,7 @@ pub struct ServerUiSink {
     tenant_id: String,
     session_id: alfred_proto::SessionId,
     event_tx: mpsc::Sender<AgentEvent>,
+    event_broadcast: tokio::sync::broadcast::Sender<AgentEvent>,
     pending_respond: Arc<Mutex<Option<oneshot::Receiver<serde_json::Value>>>>,
     timeouts: UiTimeouts,
 }
@@ -32,11 +33,20 @@ impl ServerUiSink {
         session_id: alfred_proto::SessionId,
         event_tx: mpsc::Sender<AgentEvent>,
     ) -> Self {
+        // 获取或创建 broadcast channel
+        let event_broadcast = session_mgr
+            .get_session(&tenant_id, &session_id)
+            .map(|ch| ch.event_broadcast.clone())
+            .unwrap_or_else(|| {
+                let (tx, _) = tokio::sync::broadcast::channel(256);
+                tx
+            });
         Self {
             session_mgr,
             tenant_id,
             session_id,
             event_tx,
+            event_broadcast,
             pending_respond: Arc::new(Mutex::new(None)),
             timeouts: UiTimeouts::default(),
         }
@@ -72,10 +82,12 @@ impl ServerUiSink {
 #[async_trait]
 impl UiSink for ServerUiSink {
     async fn emit(&self, event: &AgentEvent) {
-        // SSE 推送事件（非阻塞）
+        // SSE 推送事件（mpsc + broadcast 双发）
         if self.event_tx.send(event.clone()).await.is_err() {
             warn!("SSE event channel closed for session {}", self.session_id.as_str());
         }
+        // broadcast 给 session_events SSE 订阅者
+        let _ = self.event_broadcast.send(event.clone());
     }
 
     async fn interact(&self, req: &UiRequest) -> UiResponse {
