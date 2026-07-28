@@ -6,6 +6,6 @@ pub mod cli;
 pub mod headless;
 pub mod slash;
 
-pub use cli::CliArgs;
+pub use cli::{CliArgs, Command, ExtensionsAction};
 pub use headless::run_headless;
 pub use slash::{SlashCommand, parse_slash_command};

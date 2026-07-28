@@ -34,8 +34,8 @@ pub async fn run_headless(args: &CliArgs) -> Result<()> {
     use parking_lot::RwLock;
     use alfred_core::{
         AgentLoop, Conversation, LoopOptions, ModelCatalog,
-        ModelRouter, Session, SessionMode, ToolRegistry,
-        injection,
+        ModelRouter, PromptRegistry, Session, SessionMode, ToolRegistry,
+        injection, register_default_sections,
     };
     use alfred_proto::{
         ContentBlock, Message, Role, SessionConfig, SessionId,
@@ -45,13 +45,33 @@ pub async fn run_headless(args: &CliArgs) -> Result<()> {
     };
     use tokio_util::sync::CancellationToken;
 
-    // provider (AnthropicProvider or mock)
+    // provider (AnthropicProvider from env or explicit key)
     let provider: Arc<dyn alfred_core::Provider> = Arc::new(
-        alfred_infra::AnthropicProvider::new()
+        alfred_infra::AnthropicProvider::from_env()
+            .unwrap_or_else(|| alfred_infra::AnthropicProvider::new())
     );
 
-    // tool registry
+    // tool registry — 注册全部内置工具
     let tools = Arc::new(ToolRegistry::new());
+    {
+        use alfred_tools::*;
+        tools.register("Read", Arc::new(ReadTool::new()));
+        tools.register("Write", Arc::new(WriteTool::new()));
+        tools.register("Edit", Arc::new(EditTool::new()));
+        tools.register("Glob", Arc::new(GlobTool::new()));
+        tools.register("Grep", Arc::new(GrepTool::new()));
+        tools.register("Bash", Arc::new(BashTool::new()));
+        tools.register("Task", Arc::new(TaskTool::new()));
+        tools.register("MemoryStore", Arc::new(MemoryStoreTool::new()));
+        tools.register("AskUser", Arc::new(AskUserTool::new()));
+    }
+
+    // prompt registry — 注册内置 section
+    let prompts = Arc::new({
+        let reg = PromptRegistry::new();
+        register_default_sections(&reg);
+        reg
+    });
 
     // model catalog
     let catalog = Arc::new(ModelCatalog::new());
@@ -72,10 +92,13 @@ pub async fn run_headless(args: &CliArgs) -> Result<()> {
         subagent_model: SubagentModelPolicy::Inherit,
     }));
 
-    // session
-    let (_, steer_rx) = tokio::sync::mpsc::channel(16);
-    let (_, fu_rx) = tokio::sync::mpsc::channel(16);
-    let (_, nt_rx) = tokio::sync::mpsc::channel(16);
+    // channels for injection (tx 端保留供未来 steer/followup 使用)
+    let (steer_tx, steer_rx) = tokio::sync::mpsc::channel::<injection::SteerRequest>(16);
+    let (fu_tx, fu_rx) = tokio::sync::mpsc::channel(16);
+    let (nt_tx, nt_rx) = tokio::sync::mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let _ = (steer_tx, fu_tx, nt_tx); // 抑制 unused 警告
+
     let sess = Arc::new(RwLock::new(Session {
         id: SessionId::new(),
         conversation: Conversation {
@@ -101,7 +124,7 @@ pub async fn run_headless(args: &CliArgs) -> Result<()> {
         mode: SessionMode::Normal,
         injection: injection::InjectionChannels {
             steer: steer_rx,
-            interrupt: CancellationToken::new(),
+            interrupt: cancel.clone(),
             follow_up: fu_rx,
             next_turn: nt_rx,
             mode: injection::QueueMode::All,
@@ -113,13 +136,21 @@ pub async fn run_headless(args: &CliArgs) -> Result<()> {
     }));
 
     // caps
-    let caps = build_headless_caps();
+    let caps = build_headless_caps(
+        tokio::sync::mpsc::channel(1).1, // steer_rx already moved to session
+        tokio::sync::mpsc::channel(1).1, // fu_rx already moved to session
+        tokio::sync::mpsc::channel(1).1, // nt_rx already moved to session
+        cancel,
+    );
 
     // UiSink: print to stdout
     let ui: Arc<dyn UiSink> = Arc::new(StdoutUiSink);
 
-    // run AgentLoop
-    let mut stream = AgentLoop::run(sess, provider, tools, caps, ui, router, LoopOptions::with_defaults());
+    // run AgentLoop with prompts
+    let mut stream = AgentLoop::run_with_prompts(
+        sess, provider, tools, caps, ui, router,
+        LoopOptions::with_defaults(), prompts,
+    );
 
     use tokio_stream::StreamExt;
     while let Some(result) = stream.next().await {
@@ -181,14 +212,21 @@ impl UiSink for StdoutUiSink {
 }
 
 /// Build minimal caps for headless mode
-fn build_headless_caps() -> Capabilities {
+fn build_headless_caps(
+    steer_rx: tokio::sync::mpsc::Receiver<alfred_core::injection::SteerRequest>,
+    fu_rx: tokio::sync::mpsc::Receiver<String>,
+    nt_rx: tokio::sync::mpsc::Receiver<String>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Capabilities {
     use std::sync::Arc;
     use async_trait::async_trait;
+    use tokio_util::sync::CancellationToken;
     use alfred_core::{
         ConfigSource, ExecutionEnv, FileSystem, FsError, FileMetadata,
         PermissionEngine, PermissionError, PermissionRequest, PermissionRule,
         SandboxEngine, SandboxProfile, SandboxError, SessionHandle, SessionMode,
         Shell, ShellKind, ShellOpts, ShellOutput, ShellError, SessionError,
+        injection,
     };
     use alfred_proto::{Message, PermissionDecision};
 
@@ -225,10 +263,35 @@ fn build_headless_caps() -> Capabilities {
     struct LocalShell;
     #[async_trait]
     impl Shell for LocalShell {
-        async fn execute(&self, _c: &alfred_core::CommandSpec, _o: &ShellOpts) -> Result<ShellOutput, ShellError> {
-            Ok(ShellOutput { stdout: String::new(), stderr: String::new(), exit_code: 0, duration_ms: 0 })
+        async fn execute(&self, cmd: &alfred_core::CommandSpec, opts: &ShellOpts) -> Result<ShellOutput, ShellError> {
+            let start = std::time::Instant::now();
+            let program = &cmd.program;
+            let args: Vec<&str> = cmd.args.iter().map(|s| s.as_str()).collect();
+
+            let mut command = if cfg!(windows) {
+                let mut c = tokio::process::Command::new("cmd");
+                c.arg("/C").arg(program).args(&args);
+                c
+            } else {
+                let mut c = tokio::process::Command::new(program);
+                c.args(&args);
+                c
+            };
+            if let Some(cwd) = &opts.cwd {
+                command.current_dir(cwd);
+            }
+
+            let output = command.output().await
+                .map_err(|e| ShellError::ExecutionFailed(format!("{}: {}", program, e)))?;
+
+            Ok(ShellOutput {
+                stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+                exit_code: output.status.code().unwrap_or(-1),
+                duration_ms: start.elapsed().as_millis() as u64,
+            })
         }
-        fn supported_shells(&self) -> &[ShellKind] { &[] }
+        fn supported_shells(&self) -> &[ShellKind] { &[ShellKind::Bash] }
     }
 
     struct LocalExecEnv;
@@ -245,16 +308,19 @@ fn build_headless_caps() -> Capabilities {
         }
     }
 
-    struct HeadlessSess(alfred_proto::SessionId);
+    struct HeadlessSess {
+        id: alfred_proto::SessionId,
+        injection: alfred_core::injection::InjectionChannels,
+    }
     #[async_trait]
     impl SessionHandle for HeadlessSess {
-        fn id(&self) -> &alfred_proto::SessionId { &self.0 }
+        fn id(&self) -> &alfred_proto::SessionId { &self.id }
         async fn append_message(&self, _m: Message) -> Result<usize, SessionError> { Ok(0) }
         async fn active_messages(&self) -> Result<Vec<Message>, SessionError> { Ok(vec![]) }
         async fn estimate_tokens(&self) -> Result<u32, SessionError> { Ok(0) }
         fn mode(&self) -> SessionMode { SessionMode::Normal }
         async fn set_mode(&self, _m: SessionMode) {}
-        fn injection(&self) -> &alfred_core::injection::InjectionChannels { unimplemented!() }
+        fn injection(&self) -> &alfred_core::injection::InjectionChannels { &self.injection }
     }
 
     struct AllowAllPerm;
@@ -273,7 +339,7 @@ fn build_headless_caps() -> Capabilities {
         async fn validate_path(&self, _p: &std::path::Path, _m: alfred_core::AccessMode) -> Result<(), SandboxError> { Ok(()) }
         async fn validate_command(&self, _c: &alfred_core::CommandSpec) -> Result<(), SandboxError> { Ok(()) }
         async fn validate_network(&self, _h: &str) -> Result<(), SandboxError> { Ok(()) }
-        fn platform_profile(&self) -> SandboxProfile { unimplemented!() }
+        fn platform_profile(&self) -> SandboxProfile { SandboxProfile::None }
     }
 
     struct EmptyConfig;
@@ -285,7 +351,17 @@ fn build_headless_caps() -> Capabilities {
         Arc::new(LocalFs),
         Arc::new(LocalShell),
         Arc::new(LocalExecEnv),
-        Arc::new(HeadlessSess(alfred_proto::SessionId::new())),
+        Arc::new(HeadlessSess {
+            id: alfred_proto::SessionId::new(),
+            injection: injection::InjectionChannels {
+                steer: steer_rx,
+                interrupt: CancellationToken::new(),
+                follow_up: fu_rx,
+                next_turn: nt_rx,
+                mode: injection::QueueMode::All,
+                steer_propagation: injection::SteerPropagation::None,
+            },
+        }),
         Arc::new(AllowAllPerm),
         Arc::new(NoopSandbox),
         Arc::new(EmptyConfig),

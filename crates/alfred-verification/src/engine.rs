@@ -7,9 +7,9 @@
 //! 4. 全部 pass → Pass（收集 evidence）
 //! 5. 无 check → Inconclusive
 //!
-//! LLM Judge：当前为 advisory-only 占位实现（不实际调用 LLM，见 issues/P-09）。
-//! judge 配置存在时，若 `verification_agent == true` 也仅作为 advisory 证据参与，
-//! 不行使 veto 权——确定性检查是唯一的 veto 源。
+//! LLM Judge：LlmJudgeCheck 实际调用 Provider.stream() 解析 VERDICT，
+//! 仅作为 advisory 证据参与（is_deterministic=false），不行使 veto 权——
+//! 确定性检查是唯一的 veto 源。
 
 use std::sync::Arc;
 
