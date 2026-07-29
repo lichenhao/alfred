@@ -1198,4 +1198,163 @@ mod tests {
         assert!(dot.contains("first"));
         assert!(dot.contains("second"));
     }
+
+    // ── Hierarchical CLAUDE.md loading ──
+
+    #[tokio::test]
+    async fn hierarchical_load_project_memory_nested_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let subdir = root.join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        // Root CLAUDE.md
+        std::fs::write(root.join("CLAUDE.md"), "# Root\nRoot project rules").unwrap();
+        // Subdir CLAUDE.md (should override/append)
+        std::fs::write(subdir.join("CLAUDE.md"), "# Sub\nSubdir specific rules").unwrap();
+
+        let eng = InMemoryMemoryEngine::new();
+        let pm = eng.load_project_memory(&subdir).await.unwrap();
+
+        assert!(pm.sections.len() >= 2, "should load 2 CLAUDE.md files, got {}", pm.sections.len());
+        // Root should be loaded first (root→cwd order)
+        assert!(pm.sections[0].content.contains("Root project rules"));
+        assert!(pm.sections[1].content.contains("Subdir specific rules"));
+    }
+
+    #[tokio::test]
+    async fn hierarchical_load_project_memory_with_project_md() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let alfdir = root.join(".alfred").join("memory");
+        std::fs::create_dir_all(&alfdir).unwrap();
+
+        std::fs::write(root.join("CLAUDE.md"), "# Project\nMain rules").unwrap();
+        std::fs::write(alfdir.join("PROJECT.md"), "# Memory\nCustom memory notes").unwrap();
+
+        let eng = InMemoryMemoryEngine::new();
+        let pm = eng.load_project_memory(root).await.unwrap();
+        assert!(pm.sections.len() >= 2, "should load both CLAUDE.md and PROJECT.md");
+    }
+
+    #[tokio::test]
+    async fn hierarchical_load_project_memory_no_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let eng = InMemoryMemoryEngine::new();
+        let pm = eng.load_project_memory(tmp.path()).await.unwrap();
+        assert!(pm.sections.is_empty(), "should return empty when no files found");
+    }
+
+    // ── max_level filtering ──
+
+    #[tokio::test]
+    async fn recall_auto_filters_by_max_level() {
+        let eng = InMemoryMemoryEngine::new();
+
+        // Store entries at different levels
+        let session_entry = MemoryEntry {
+            id: MemoryId::new(),
+            kind: MemoryKind::Pattern,
+            content: "session pattern".to_string(),
+            source_session: SessionId::new(),
+            confidence: 0.9,
+            created_at: chrono::Utc::now(),
+            level: alfred_proto::MemoryLevel::Session,
+        };
+        let project_entry = MemoryEntry {
+            id: MemoryId::new(),
+            kind: MemoryKind::Pattern,
+            content: "project pattern".to_string(),
+            source_session: SessionId::new(),
+            confidence: 0.9,
+            created_at: chrono::Utc::now(),
+            level: alfred_proto::MemoryLevel::Project,
+        };
+        eng.store_auto(session_entry).await.unwrap();
+        eng.store_auto(project_entry).await.unwrap();
+
+        // max_level = Session → only session entries
+        let scope_session = RecallScope {
+            min_score: 0.0,
+            decay_factor: 1.0,
+            max_results: 100,
+            max_level: Some(alfred_proto::MemoryLevel::Session),
+        };
+        let results = eng.recall_auto("pattern", &scope_session).await.unwrap();
+        assert_eq!(results.len(), 1, "max_level=Session should return only session-level entries");
+        assert!(results[0].content.contains("session pattern"));
+
+        // max_level = Project → session + project entries
+        let scope_project = RecallScope {
+            min_score: 0.0,
+            decay_factor: 1.0,
+            max_results: 100,
+            max_level: Some(alfred_proto::MemoryLevel::Project),
+        };
+        let results = eng.recall_auto("pattern", &scope_project).await.unwrap();
+        assert_eq!(results.len(), 2, "max_level=Project should return session + project entries");
+
+        // max_level = None → all entries
+        let scope_all = RecallScope {
+            min_score: 0.0,
+            decay_factor: 1.0,
+            max_results: 100,
+            max_level: None,
+        };
+        let results = eng.recall_auto("pattern", &scope_all).await.unwrap();
+        assert_eq!(results.len(), 2, "max_level=None should return all entries");
+    }
+
+    // ── MemoryConsolidator ──
+
+    #[tokio::test]
+    async fn consolidator_skips_when_insufficient_entries() {
+        let eng: std::sync::Arc<dyn alfred_core::MemoryEngine> = std::sync::Arc::new(InMemoryMemoryEngine::new());
+        let config = ConsolidatorConfig {
+            interval_hours: 1,
+            min_sessions: 10,
+        };
+
+        // Only 1 entry — below min_sessions
+        eng.store_auto(make_entry("decision to use rust", MemoryKind::Decision)).await.unwrap();
+
+        let result = consolidate(&eng, &config).await.unwrap();
+        assert_eq!(result, 0, "should skip consolidation with insufficient entries");
+    }
+
+    #[tokio::test]
+    async fn consolidator_promotes_high_frequency_patterns() {
+        let eng: std::sync::Arc<dyn alfred_core::MemoryEngine> = std::sync::Arc::new(InMemoryMemoryEngine::new());
+        let config = ConsolidatorConfig {
+            interval_hours: 1,
+            min_sessions: 3,
+        };
+
+        // Store 3 similar entries (same prefix) → should trigger promotion
+        for _ in 0..3 {
+            eng.store_auto(MemoryEntry {
+                id: MemoryId::new(),
+                kind: MemoryKind::Pattern,
+                content: "pattern: use tokio for async runtime in all cases".to_string(),
+                source_session: SessionId::new(),
+                confidence: 0.5,
+                created_at: chrono::Utc::now(),
+                level: alfred_proto::MemoryLevel::Session,
+            }).await.unwrap();
+        }
+
+        let result = consolidate(&eng, &config).await.unwrap();
+        assert!(result >= 1, "should promote at least 1 high-frequency pattern, got {}", result);
+
+        // Verify a Project-level entry was created (check across all entries)
+        let scope_all = RecallScope {
+            min_score: 0.0,
+            decay_factor: 1.0,
+            max_results: 100,
+            max_level: None,
+        };
+        let recalled = eng.recall_auto("tokio", &scope_all).await.unwrap();
+        let has_project = recalled.iter().any(|e| e.level == alfred_proto::MemoryLevel::Project);
+        assert!(has_project, "should have at least one Project-level entry after promotion");
+    }
 }

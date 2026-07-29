@@ -114,3 +114,41 @@ async fn lsp_status_ready() {
     // tree-sitter 提供语法诊断，lsp_status 为 Ready
     assert_eq!(engine.lsp_status(), LspStatus::Ready);
 }
+
+#[tokio::test]
+async fn diagnostics_detects_syntax_errors_in_broken_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("broken.rs");
+    // Missing closing brace — tree-sitter should produce ERROR/MISSING nodes
+    fs::write(&path, "fn main() {\n    let x = 42\n}\n").unwrap();
+
+    let engine = FileBasedPerceptionEngine::with_cwd();
+    let result = engine.diagnostics(&path).await;
+    assert!(result.is_ok(), "diagnostics should succeed with tree-sitter");
+    let diags = result.unwrap();
+    assert!(!diags.is_empty(), "broken code should produce at least 1 diagnostic");
+    assert_eq!(diags[0].severity, alfred_perception::DiagnosticSeverity::Error);
+    assert!(diags[0].location.line > 0, "diagnostic should have valid line number");
+}
+
+#[tokio::test]
+async fn diagnostics_detects_missing_tokens() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("missing.rs");
+    // Missing semicolon — tree-sitter may produce MISSING node
+    fs::write(&path, "fn broken() {\n    let x = 42\n    println!(\"{}\", x)\n}\n").unwrap();
+
+    let engine = FileBasedPerceptionEngine::with_cwd();
+    let result = engine.diagnostics(&path).await;
+    assert!(result.is_ok(), "diagnostics should succeed");
+    let diags = result.unwrap();
+    // Should have at least one error (missing semicolons)
+    assert!(!diags.is_empty(), "code with missing semicolons should produce diagnostics");
+}
+
+#[tokio::test]
+async fn diagnostics_on_nonexistent_file_returns_err() {
+    let engine = FileBasedPerceptionEngine::with_cwd();
+    let result = engine.diagnostics(std::path::Path::new("/nonexistent/file.rs")).await;
+    assert!(result.is_err(), "nonexistent file should return error");
+}

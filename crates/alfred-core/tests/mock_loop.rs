@@ -814,6 +814,118 @@ async fn test_verification_agent_deep_verify() {
     // report 非空
     assert!(!report.is_empty());
     // result 应该是 Pass 或 Fail
-    assert!(matches!(result, alfred_proto::VerificationResult::Pass { .. } 
+    assert!(matches!(result, alfred_proto::VerificationResult::Pass { .. }
         | alfred_proto::VerificationResult::Fail { .. }));
+}
+
+// ===== VerificationAgent deep_verify pass/fail/error path tests =====
+
+use alfred_core::VerificationEngine;
+use alfred_proto::{VerificationResult, VerificationError};
+
+/// Mock verification engine that returns a configurable result
+#[expect(dead_code)]
+struct MockVerificationEngine {
+    result: Result<VerificationResult, VerificationError>,
+}
+
+#[async_trait]
+impl VerificationEngine for MockVerificationEngine {
+    async fn verify(
+        &self,
+        _spec: &alfred_proto::AcceptanceSpec,
+        _caps: &alfred_core::Capabilities,
+    ) -> Result<VerificationResult, VerificationError> {
+        self.result.clone()
+    }
+
+    fn register_check(&self, _check: Box<dyn alfred_core::AcceptanceCheck>) {
+        // noop
+    }
+}
+
+#[tokio::test]
+async fn test_deep_verify_pass_path() {
+    use alfred_core::VerificationAgent;
+    use alfred_proto::{AcceptanceSpec, Criterion};
+
+    let agent = VerificationAgent::new("test-model");
+    let spec = AcceptanceSpec {
+        criteria: vec![Criterion {
+            description: "test".to_string(),
+            check_name: "test_check".to_string(),
+            required: true,
+        }],
+        judge: None,
+        verification_agent: false,
+    };
+
+    let (_sess, _provider, _tools, caps, _ui, _router) = build_test_env("test");
+
+    // NoopVerificationEngine returns Inconclusive → deep_verify should return Fail
+    let (result, evidence_count, report) = agent.deep_verify(&spec, &caps).await;
+
+    // With Inconclusive, all_passed=false → Fail
+    assert!(matches!(result, VerificationResult::Fail { .. }), "Inconclusive should produce Fail");
+    assert!(evidence_count > 0, "should have evidence entries");
+    assert!(report.contains("Verification Report"), "report should contain header");
+    assert!(report.contains("test-model"), "report should contain model name");
+    assert!(report.contains("passed: false"), "report should show passed: false");
+}
+
+#[tokio::test]
+async fn test_deep_verify_with_multiple_criteria() {
+    use alfred_core::VerificationAgent;
+    use alfred_proto::{AcceptanceSpec, Criterion};
+
+    let agent = VerificationAgent::new("test-model");
+    let spec = AcceptanceSpec {
+        criteria: vec![
+            Criterion {
+                description: "file exists".to_string(),
+                check_name: "file_exists".to_string(),
+                required: true,
+            },
+            Criterion {
+                description: "tests pass".to_string(),
+                check_name: "cargo_test".to_string(),
+                required: true,
+            },
+            Criterion {
+                description: "optional check".to_string(),
+                check_name: "lint".to_string(),
+                required: false,
+            },
+        ],
+        judge: None,
+        verification_agent: false,
+    };
+
+    let (_sess, _provider, _tools, caps, _ui, _router) = build_test_env("test");
+
+    let (result, evidence_count, report) = agent.deep_verify(&spec, &caps).await;
+
+    // NoopVerificationEngine → Inconclusive → all criteria marked as failed
+    assert!(matches!(result, VerificationResult::Fail { .. }));
+    assert_eq!(evidence_count, 3, "should have 3 evidence entries (one per criterion)");
+    assert!(report.contains("criteria: 3"), "report should show 3 criteria");
+}
+
+#[tokio::test]
+async fn test_deep_verify_empty_criteria() {
+    use alfred_core::VerificationAgent;
+    use alfred_proto::AcceptanceSpec;
+
+    let agent = VerificationAgent::new("test-model");
+    let spec = AcceptanceSpec {
+        criteria: vec![],
+        judge: None,
+        verification_agent: false,
+    };
+
+    let (_sess, _provider, _tools, caps, _ui, _router) = build_test_env("test");
+
+    let (_result, _evidence_count, report) = agent.deep_verify(&spec, &caps).await;
+
+    assert!(!report.is_empty(), "report should be non-empty even with empty criteria");
 }

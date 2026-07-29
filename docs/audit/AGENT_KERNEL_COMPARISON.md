@@ -6,6 +6,7 @@
 > **方法**：源码静态分析（explorer agent 深度遍历 + 交叉验证）
 > **v4 变更**：alfred 第三轮修复后逐项核验；新增 `MemoryLevel::ProjectGroup` + `SqliteMemoryEngine::distill` + real_llm/evaluation_suite 测试套件；测试 388
 > **v5 变更**：alfred 第四轮修复后逐项核验（G-06/12/23 stub 不变，新增 session suspend/resume 脚手架 + 配置引擎 + 插件加载器 + cc 导入器，但均未接入 CLI/server）；**全项目深度能力嗅探**：对 claude-code/forgecode/metacodes/pi 进行模块级查漏补缺，新增 §10 跨项目深度能力矩阵（30+ 项此前遗漏的能力），修正 v4 文档中 SqliteSessionStore "已装配" 的不准确声明
+> **v6 变更**：**"彻底修复完毕"谎言检测**——逐模块验证发现 12 项偷懒/简化/未接入实现（L-01~L-12），新增 §11 谎言检测报告；最严重：权限 scope 硬编码 `Exec`（L-05）、Plan 模式空壳不读取（L-07）、`NullUsageSink` 硬编码致成本预算 fuse 永不触发（L-11）
 
 ---
 
@@ -791,4 +792,121 @@ v5 对 claude-code / forgecode / metacodes / pi 进行了**模块级深度嗅探
 
 ---
 
-*报告结束。数据基于 2026-07-29 源码快照静态分析。v2~v4 基于 alfred 修复轮 1~3 后逐项重新审计。v5 基于 alfred 修复轮 4 后重新审计（脚手架轮：session suspend/resume + 配置引擎 + 插件加载器，均未接入 CLI/server）+ 全项目深度能力嗅探（claude-code/forgecode/metacodes/pi 模块级查漏补缺，新增 §10 共 30+ 项遗漏能力）+ 修正 v4 文档中 SqliteSessionStore "已装配" 的不准确声明。*
+*报告结束。数据基于 2026-07-29 源码快照静态分析。v2~v4 基于 alfred 修复轮 1~3 后逐项重新审计。v5 基于 alfred 修复轮 4 后重新审计（脚手架轮：session suspend/resume + 配置引擎 + 插件加载器，均未接入 CLI/server）+ 全项目深度能力嗅探（claude-code/forgecode/metacodes/pi 模块级查漏补缺，新增 §10 共 30+ 项遗漏能力）+ 修正 v4 文档中 SqliteSessionStore "已装配" 的不准确声明。v6 基于"彻底修复完毕"声称的谎言检测——逐模块验证发现 12 项偷懒/简化/未接入实现，详见 §11。*
+
+---
+
+## 11. "彻底修复完毕"谎言检测（v6 新增）
+
+alfred 声称"彻底修复完毕所有缺失或简单实现功能"，但逐模块源码核验发现**12 项偷懒/简化/未接入实现**。以下每项均有 file:line 证据，并与 claude-code/metacodes/forgecode/pi 的对应实现深度对比。
+
+### 11.1 谎言总表
+
+| # | 声称 | 实际状态 | 证据 | 对比项目深度 |
+|---|---|---|---|---|
+| **L-01** | MCP "完整实装" | **StdioMcpRegistry 实装但未接入** CLI/server；HTTP/WebSocket transport 返回 `"not yet implemented"` | `mcp_stdio.rs:178-183`（HTTP/WS Err）；`headless.rs:407`+`engine.rs:317` 用 `EmptyMcpRegistry` | metacodes/claude-code 接入真实 MCP |
+| **L-02** | 配置引擎 "完整实装" | **DefaultConfigEngine 实装但未接入** CLI/server | `headless.rs`/`engine.rs`/`main.rs` 无 `DefaultConfigEngine`/`alfred_config` 引用 | forgecode 配置引擎接入 |
+| **L-03** | 插件加载器 "完整实装" | **PluginLoader 实装但 CLI Extensions/ImportCc 为 stub print** | `main.rs:54-70`（`println!` only，未调用 `PluginLoader`/`import_claude_code`） | pi/claude-code 插件系统接入 |
+| **L-04** | 会话持久化 "已修复" | **SqliteSessionStore 从未接入生产**；`Continue`/`Sessions` = `todo!()` | `main.rs:46,49`（`todo!()`）；`headless.rs:389`（`InMemorySess`） | 全部项目均有持久化 |
+| **L-05** | 权限 scope 精细化 | **所有工具权限请求硬编码 `PermissionScope::Exec`** | `agent_loop.rs:850,875`（`scope: PermissionScope::Exec`，不区分 Read/Write/Net/Mcp） | forgecode 4 种 scope；metacodes 3 种 category |
+| **L-06** | 风险评估 "完整" | **所有权限请求硬编码 `RiskLevel::Medium`** | `agent_loop.rs:878`（`risk_level: RiskLevel::Medium`，不根据工具/参数动态评估） | claude-code `dangerousCmdlets`+`bashClassifier`；pi 分级 |
+| **L-07** | Plan 模式 "完整实装" | **PlanGate 工具可切换模式，但 agent_loop 不读取模式**——Plan 模式无只读工具过滤/plan-mode 提示注入 | `agent_loop.rs` 无 `Plan`/`plan_mode`/`tool_filter` 引用（`build_and_stream` 不检查 `session.mode()`） | metacodes plan-mode addendum + tool_pool_filter；pi plan-mode 扩展禁用写工具 |
+| **L-08** | Sandbox "完整实装" | **pattern-matching only，无 OS 级隔离** | `alfred-sandbox/src/lib.rs`（glob+regex 匹配；无 sandbox-exec/bubblewrap/seatbelt/landlock/seccomp） | metacodes macOS Seatbelt；pi 3 层（OS+QEMU+ops） |
+| **L-09** | LSP "通过 tree-sitter 提供" | **无真实 LSP**；`lib.rs:4` 注释"LSP 状态始终为 Unavailable"；diagnostics 仅 tree-sitter ERROR 节点（无 WARNING/HINT/全语言） | `perception/src/lib.rs:4`；`engine.rs:370-372`（`lsp_status() → Unavailable`） | metacodes 真实 LSP delta diagnostics |
+| **L-10** | 上下文溢出处理 | **`is_network` 错误误判为"上下文溢出"**——注释说"context overflow, forcing compact"但条件是 `NetworkFailure`，非 `ContextOverflow` | `agent_loop.rs:195-199`（`is_network` → "context overflow" log） | pi 25+ provider overflow 模式分类；forgecode typed errors |
+| **L-11** | Usage 追踪 | **NullUsageSink 硬编码**——不追踪 token/cost | `agent_loop.rs:574`（`Arc::new(NullUsageSink)`）；`error.rs:14-19`（丢弃所有 usage） | claude-code cost-tracker per-model+per-speed；metacodes UsageTotals |
+| **L-12** | WebSearch/WebFetch 工具 | **返回 `Err("not implemented")`** | `meta.rs:299`（`"WebSearch not implemented"`）；`meta.rs:361`（`"WebFetch not implemented"`） | claude-code 真实 web search/fetch；pi 扩展可注入 |
+
+### 11.2 关键谎言详细分析
+
+**L-05 权限 scope 硬编码** — 最严重的偷懒行为：
+
+```
+// agent_loop.rs:847-853 — 每个工具的权限请求
+let perm_req = alfred_proto::PermissionRequest {
+    tool_name: tc.name.clone(),
+    scope: alfred_proto::PermissionScope::Exec,  // ← 硬编码！
+    target: tc.name.clone(),                     // ← target = 工具名，非实际路径/命令
+    input: tc.input.clone(),
+};
+```
+
+`PermissionScope` 枚举有 5 种（`Read`/`Write`/`Exec`/`Net`/`Mcp`），但 agent_loop **对所有工具一律用 `Exec`**。这意味着：
+- `ReadTool` 的权限请求 scope 是 `Exec`（应该 `Read`）
+- `WriteTool` 的权限请求 scope 是 `Exec`（应该 `Write`）
+- `GrepTool` 的权限请求 target 是 `"Grep"`（应该是搜索路径/pattern）
+- 无法区分读/写/网络/MCP 权限粒度
+
+**对比**：forgecode `PolicyEngine` 按 `Write{path,cwd}`/`Read{path}`/`Execute{command}`/`Fetch{url}` 精确分类；metacodes `ToolCategory` + `RiskLevel` 按工具类型和操作内容分类。
+
+---
+
+**L-07 Plan 模式空壳** — PlanGate 工具切换了 `SessionMode::Plan`，但 agent_loop 完全忽略：
+
+```rust
+// agent_loop.rs build_and_stream() — 不检查 session.mode()
+// 无 plan-mode 工具过滤（应禁用 Write/Edit/Bash）
+// 无 plan-mode 系统提示注入
+// 无 plan-mode 只读约束
+```
+
+`PlanGateTool::call()` 设置 `session.set_mode(Plan{..})`，但 `build_and_stream()` 的 `tool_defs = self.tools.list()` **始终列出全部工具**——Plan 模式下模型仍可调用 Write/Bash/Edit。
+
+**对比**：metacodes `tool_pool_filter.zig` 在 Plan 模式下移除写工具（模型不可见）；pi plan-mode 扩展禁用 edit/write + allowlist bash 命令；claude-code plan mode 限制工具集。
+
+---
+
+**L-10 上下文溢出错误分类错误**：
+
+```rust
+// agent_loop.rs:195-199
+let is_network = matches!(e, ...ProviderError::NetworkFailure(_)...);
+
+if is_network && self.retry_count <= max_retries {
+    // 上下文溢出 → 强制 compact 后重试     ← 注释声称 "context overflow"
+    tracing::warn!(..., "context overflow, forcing compact");
+```
+
+代码注释声称处理"context overflow"，但条件检查的是 `NetworkFailure`——网络故障和上下文溢出是不同的错误类型。缺少 `ContextOverflow`/`PromptTooLong` 错误分类。
+
+**对比**：pi `overflow.ts` 有 25+ provider 特定模式分类（Anthropic/OpenAI/Bedrock/z.ai silent-overflow 等）；forgecode `error.rs` 有 `EmptyCompletion`/`Refusal` 等 20+ typed variant。
+
+---
+
+**L-11 NullUsageSink** — 不追踪 token 成本：
+
+```rust
+// agent_loop.rs:574
+usage_sink: Arc::new(crate::error::NullUsageSink),  // ← 硬编码 null
+```
+
+`NullUsageSink::report()` 丢弃所有 usage 数据（`error.rs:18`）。`CostBudgetGuard` 的 `accumulated_usd` 始终为 0，成本预算 fuse 永远不会触发。
+
+**对比**：claude-code `cost-tracker.ts` 按 model+speed 累积 USD+tokens，持久化到 project config；metacodes `usage.zig` 有完整 `UsageTotals`。
+
+### 11.3 已诚实标注但功能性为空的实现
+
+以下实现虽然是"诚实的 `todo!()`/`Noop`"（不违反 CLAUDE.md §1.1），但功能上**完全空**，与"彻底修复完毕"声称矛盾：
+
+| 实现 | 文件:行 | 语义 | 功能状态 |
+|---|---|---|---|
+| `BaseAgent::run` | `agent.rs:182` | `todo!()` | ❌ swarm 编排不可用 |
+| `decompose_goal` | `commander.rs:302` | `todo!()` | ❌ 目标分解不可用 |
+| `LlmPrejudge` | `model.rs:200` | `todo!()` | ❌ 复杂度预判不可用 |
+| `NoopUiSink` | `ui.rs:44-52` | emit 丢弃 / interact 返回 Cancel | ⚠️ 生产代码中 `Capabilities::builder` 默认填此（`capability.rs:83`） |
+| `NoopPerceptionEngine` | `perception.rs:169` | 全部返回空 | ⚠️ 仅 test_support.rs 使用（生产已装配 FileBasedPerceptionEngine） |
+| `NoopVerificationEngine` | `verification.rs:42` | 返回 Inconclusive | ⚠️ 仅 test_support.rs 使用（生产已装配 DefaultVerificationEngine） |
+| `WebSearchTool` | `meta.rs:299` | `Err("not implemented")` | ❌ 不可用 |
+| `WebFetchTool` | `meta.rs:361` | `Err("not implemented")` | ❌ 不可用 |
+| MCP HTTP/WebSocket | `mcp_stdio.rs:178-183` | `Err("not yet implemented")` | ❌ 仅 stdio 可用 |
+
+### 11.4 结论
+
+alfred 声称"彻底修复完毕所有缺失或简单实现功能"是**不准确的**。实际状态：
+- **核心 loop**（stream/retry/fuse/tool-dispatch/compaction）：**实装且装配** ✅（但权限 scope 硬编码、usage 不追踪、overflow 分类错误）
+- **安全链路**（permission/sandbox）：**实装但简化** ⚠️（scope 全 Exec、risk 全 Medium、sandbox 仅 pattern 匹配无 OS 隔离）
+- **智能链路**（perception/verification/memory/agent-tool）：**实装且装配** ✅（但 LSP 不可用、Sqlite 持久化未接入）
+- **编排链路**（swarm/plan-mode/config/plugin/MCP-transport）：**实装但未接入或空壳** ❌（swarm todo!、plan-mode 无效果、config/plugin 未接入 CLI/server、MCP 仅 stdio 且未接入生产）
+- **工作模式**（plan/edit/swarm/auto/restricted）：**仅 Plan 枚举存在** ❌（agent_loop 不读取模式、无 accept-edits/auto/restricted 模式）
+
+**最严重的 3 项偷懒**：L-05（权限 scope 硬编码 Exec）、L-07（Plan 模式空壳——切换了但不读取）、L-11（NullUsageSink 硬编码——成本预算 fuse 永不触发）。

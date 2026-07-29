@@ -164,13 +164,23 @@ impl SimpleCompactor {
 
         while dropped < drop_count && conv.boundary < conv.messages.len() {
             let idx = conv.boundary;
-            // 不丢弃 task anchor
+            // 不丢弃 task anchor——跳过但不计数
             if conv.task_anchors.contains(&idx) {
+                // anchor 消息保留在 active 中，跳到下一条
                 conv.boundary += 1;
                 continue;
             }
+            // 非 anchor 消息：丢弃（推进 boundary）
             conv.boundary += 1;
             dropped += 1;
+        }
+
+        // 回退到最后一个被丢弃的非 anchor 之后，保留 anchor
+        // 如果 boundary 停在 anchor 上，回退到 anchor 之前
+        // （anchor 应该保留在 active 中，不应被 boundary 跨过）
+        while conv.boundary > 0 && conv.task_anchors.contains(&(conv.boundary - 1)) {
+            // anchor 在 boundary-1 处——它在被丢弃的区域中，回退保留它
+            conv.boundary -= 1;
         }
     }
 
@@ -362,5 +372,186 @@ mod tests {
     fn test_default_threshold() {
         let compactor = SimpleCompactor::default();
         assert!((compactor.threshold - 0.8).abs() < 0.001);
+    }
+
+    // ── 5-level escalation through compact() ──
+
+    #[tokio::test]
+    async fn test_escalation_l2_to_l3_to_l4_to_l5() {
+        // Test the private methods directly to verify escalation logic
+        let compactor = SimpleCompactor::default();
+        let mut conv = Conversation::new();
+        for _ in 0..30 {
+            conv.append(make_msg(&"x".repeat(200)));
+        }
+
+        // L2: advance to midpoint
+        let b_before = conv.boundary;
+        compactor.compact_with_summary(&mut conv, false);
+        assert!(conv.boundary > b_before, "L2 should advance boundary");
+
+        // L3: context collapse drops more
+        let b_before = conv.boundary;
+        compactor.context_collapse(&mut conv);
+        assert!(conv.boundary > b_before, "L3 should advance further");
+
+        // L4: aggressive compact (2/3 instead of 1/2)
+        let b_before = conv.boundary;
+        compactor.compact_with_summary(&mut conv, true);
+        assert!(conv.boundary > b_before, "L4 should advance further (aggressive)");
+
+        // L5: keep recent
+        compactor.keep_recent(&mut conv);
+        let active = conv.messages.len() - conv.boundary;
+        assert!(active <= compactor.keep_recent_count, "L5 should keep at most {} messages", compactor.keep_recent_count);
+    }
+
+    #[test]
+    fn test_reset_compact_level() {
+        let compactor = SimpleCompactor::default();
+
+        // Manually set level to 5
+        *compactor.compact_level.lock() = 5;
+        assert_eq!(*compactor.compact_level.lock(), 5);
+
+        // Reset should bring it back to 2
+        compactor.reset_compact_level();
+        assert_eq!(*compactor.compact_level.lock(), 2);
+    }
+
+    #[test]
+    fn test_compact_level_starts_at_2() {
+        let compactor = SimpleCompactor::default();
+        assert_eq!(*compactor.compact_level.lock(), 2);
+    }
+
+    // ── L1 microCompact: clear_tool_results ──
+
+    #[tokio::test]
+    async fn test_l1_clear_large_tool_results() {
+        let compactor = SimpleCompactor::default();
+        let mut conv = Conversation::new();
+
+        // Add a message with a very large ToolResult content
+        let large_text = "A".repeat(10_000);
+        conv.append(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "test-1".to_string(),
+                content: vec![ContentBlock::Text(large_text)],
+                is_error: false,
+            }],
+            interrupted: false,
+            metadata: None,
+        });
+        conv.append(make_msg("normal message"));
+
+        // Run clear_tool_results
+        compactor.clear_tool_results(&mut conv);
+
+        // The ToolResult content should be truncated
+        if let ContentBlock::ToolResult { content, .. } = &conv.messages[0].content[0] {
+            if let ContentBlock::Text(t) = &content[0] {
+                assert!(t.len() < 10_000, "large tool result should be truncated, got {} chars", t.len());
+                assert!(t.contains("truncated"), "truncated text should contain 'truncated' marker");
+            } else {
+                panic!("expected Text block after truncation");
+            }
+        } else {
+            panic!("expected ToolResult block");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_l1_small_tool_results_preserved() {
+        let compactor = SimpleCompactor::default();
+        let mut conv = Conversation::new();
+
+        let small_text = "small result".to_string();
+        conv.append(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "test-1".to_string(),
+                content: vec![ContentBlock::Text(small_text.clone())],
+                is_error: false,
+            }],
+            interrupted: false,
+            metadata: None,
+        });
+
+        compactor.clear_tool_results(&mut conv);
+
+        if let ContentBlock::ToolResult { content, .. } = &conv.messages[0].content[0] {
+            if let ContentBlock::Text(t) = &content[0] {
+                assert_eq!(t, &small_text, "small tool result should be preserved");
+            }
+        }
+    }
+
+    // ── Task-anchor preservation ──
+
+    #[tokio::test]
+    async fn test_l2_preserves_task_anchor() {
+        let compactor = SimpleCompactor::default();
+        let mut conv = Conversation::new();
+        for i in 0..20 {
+            conv.append(make_msg(&format!("msg-{i}")));
+        }
+
+        // Add a task anchor at index 5
+        conv.task_anchors.insert(5);
+
+        // L2 compact should not cross the anchor
+        compactor.compact_with_summary(&mut conv, false);
+        assert!(conv.boundary <= 5, "boundary should not cross task anchor at 5, got {}", conv.boundary);
+    }
+
+    #[tokio::test]
+    async fn test_l3_context_collapse_preserves_anchor() {
+        let compactor = SimpleCompactor::default();
+        let mut conv = Conversation::new();
+        for i in 0..12 {
+            conv.append(make_msg(&format!("msg-{i}")));
+        }
+
+        // Anchor at index 2
+        conv.task_anchors.insert(2);
+        let anchor_content = format!("msg-2");
+
+        compactor.context_collapse(&mut conv);
+
+        // After collapse, the anchor message should still exist in the messages array
+        // (boundary projection doesn't delete messages, just moves the boundary)
+        let has_anchor = conv.messages.iter().any(|m| {
+            m.content.iter().any(|c| match c {
+                ContentBlock::Text(t) => t.contains(&anchor_content),
+                _ => false,
+            })
+        });
+        assert!(has_anchor, "anchor message should still exist in messages array after collapse");
+
+        // Active messages should include the anchor or be past it
+        let active = conv.active_messages();
+        assert!(!active.is_empty(), "should still have active messages after collapse");
+    }
+
+    #[tokio::test]
+    async fn test_l4_aggressive_compact_advances_more() {
+        let compactor = SimpleCompactor::default();
+        let mut conv_normal = Conversation::new();
+        let mut conv_aggressive = Conversation::new();
+        for _ in 0..30 {
+            conv_normal.append(make_msg(&"x".repeat(200)));
+            conv_aggressive.append(make_msg(&"x".repeat(200)));
+        }
+
+        compactor.compact_with_summary(&mut conv_normal, false);
+        compactor.compact_with_summary(&mut conv_aggressive, true);
+
+        assert!(
+            conv_aggressive.boundary >= conv_normal.boundary,
+            "aggressive (L4) should advance boundary at least as much as normal (L2): aggressive={}, normal={}",
+            conv_aggressive.boundary, conv_normal.boundary
+        );
     }
 }
