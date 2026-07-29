@@ -11,6 +11,13 @@
 //!（export_docs / export_dag，GraphViz DOT）。
 
 mod sqlite;
+mod compactor;
+mod kg_bridge;
+mod consolidator;
+
+pub use compactor::SimpleCompactor;
+pub use kg_bridge::export_symbols_to_kg;
+pub use consolidator::{consolidate, ConsolidatorConfig};
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -34,10 +41,7 @@ pub use sqlite::SqliteMemoryEngine;
 
 /// 一个已提交的 DAG（任务图）
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 struct StoredDag {
-    dag_id: DagId,
-    root_task_id: TaskId,
     nodes: Vec<TaskNode>,
     /// step_index -> PlanStep.text，用于 export
     step_texts: Vec<String>,
@@ -96,6 +100,17 @@ pub(crate) fn tokenize(query: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .collect()
+}
+
+/// MemoryLevel 数值化（用于 max_level 过滤）
+pub(crate) fn memory_level_rank(level: alfred_proto::MemoryLevel) -> u8 {
+    use alfred_proto::MemoryLevel;
+    match level {
+        MemoryLevel::Session => 0,
+        MemoryLevel::Project => 1,
+        MemoryLevel::ProjectGroup => 2,
+        MemoryLevel::User => 3,
+    }
 }
 
 /// 计算自管记忆条目的匹配分数（0.0..=1.0）
@@ -161,32 +176,53 @@ impl MemoryEngine for InMemoryMemoryEngine {
     // ── 通道 A：项目记忆 ───────────────────────────────────────
 
     async fn load_project_memory(&self, cwd: &Path) -> Result<ProjectMemory, MemoryError> {
-        // 优先 CLAUDE.md，回退 .alfred/memory/PROJECT.md
-        let candidates = [
-            cwd.join("CLAUDE.md"),
-            cwd.join(".alfred").join("memory").join("PROJECT.md"),
-        ];
-        for path in &candidates {
-            if path.is_file() {
-                let body = std::fs::read_to_string(path).map_err(|e| {
-                    MemoryError::StoreFailure(format!("read {}: {e}", path.display()))
-                })?;
-                let sections = parse_markdown_sections(&body, &path.to_string_lossy());
-                debug!(
-                    "load_project_memory: loaded {} sections from {}",
-                    sections.len(),
-                    path.display()
-                );
-                return Ok(ProjectMemory {
-                    sections,
-                    source_path: path.clone(),
-                });
+        // 层级加载：从 cwd 向上递归到 home/root，收集所有 CLAUDE.md，
+        // 顺序为 root→cwd（子目录覆盖父目录），借鉴 metacodes §1.2 upward recursion
+        let mut sections = Vec::new();
+        let mut source_path = std::path::PathBuf::new();
+
+        // 收集从 cwd 到 root 的所有 CLAUDE.md 路径（reverse: root first）
+        let mut claude_paths = Vec::new();
+        let mut current = Some(cwd);
+        while let Some(dir) = current {
+            let candidate = dir.join("CLAUDE.md");
+            if candidate.is_file() {
+                claude_paths.push(candidate);
             }
+            // 也检查 .alfred/memory/PROJECT.md
+            let project_md = dir.join(".alfred").join("memory").join("PROJECT.md");
+            if project_md.is_file() {
+                claude_paths.push(project_md);
+            }
+            current = dir.parent();
         }
-        // 无文件：返回空，不视为错误
+        // 反转：root → cwd 顺序（父目录先加载，子目录覆盖）
+        claude_paths.reverse();
+
+        for path in &claude_paths {
+            let body = std::fs::read_to_string(path).map_err(|e| {
+                MemoryError::StoreFailure(format!("read {}: {e}", path.display()))
+            })?;
+            let parsed = parse_markdown_sections(&body, &path.to_string_lossy());
+            debug!(
+                "load_project_memory: loaded {} sections from {}",
+                parsed.len(),
+                path.display()
+            );
+            sections.extend(parsed);
+            source_path = path.clone();
+        }
+
+        if sections.is_empty() {
+            // 无文件：返回空，不视为错误
+            return Ok(ProjectMemory {
+                sections: vec![],
+                source_path: std::path::PathBuf::new(),
+            });
+        }
         Ok(ProjectMemory {
-            sections: vec![],
-            source_path: std::path::PathBuf::new(),
+            sections,
+            source_path,
         })
     }
 
@@ -199,8 +235,17 @@ impl MemoryEngine for InMemoryMemoryEngine {
     ) -> Result<Vec<MemoryEntry>, MemoryError> {
         let tokens = tokenize(query);
         let mem = self.auto_mem.read();
+        let max_level_rank = scope.max_level.map(memory_level_rank);
         let mut scored: Vec<(f32, MemoryEntry)> = mem
             .values()
+            .filter(|e| {
+                // max_level 过滤：只召回 <= max_level 的记忆
+                if let Some(max_rank) = max_level_rank {
+                    memory_level_rank(e.level) <= max_rank
+                } else {
+                    true
+                }
+            })
             .map(|e| (score_entry_impl(&tokens, e), e.clone()))
             .filter(|(s, _)| *s >= scope.min_score)
             .collect();
@@ -400,8 +445,6 @@ impl MemoryEngine for InMemoryMemoryEngine {
             dags.insert(
                 dag_id.clone(),
                 StoredDag {
-                    dag_id: dag_id.clone(),
-                    root_task_id: root_task_id.clone(),
                     nodes,
                     step_texts,
                 },
@@ -579,9 +622,9 @@ impl MemoryEngine for InMemoryMemoryEngine {
                             continue;
                         };
 
-                        // 截取前 500 字符作为记忆内容
-                        let content = if text.len() > 500 {
-                            text[..500].to_string()
+                        // 截取前 500 字符作为记忆内容（char-boundary 安全）
+                        let content = if text.chars().count() > 500 {
+                            text.chars().take(500).collect::<String>()
                         } else {
                             text.clone()
                         };
@@ -594,6 +637,7 @@ impl MemoryEngine for InMemoryMemoryEngine {
                             source_session: session_id.clone(),
                             confidence: 0.7,
                             created_at: chrono::Utc::now(),
+                            level: alfred_proto::MemoryLevel::Session,
                         };
                         self.store_auto(entry).await?;
                         extracted_ids.push(id);
@@ -674,6 +718,7 @@ mod tests {
             min_score,
             decay_factor: 0.9,
             max_results,
+            max_level: None,
         }
     }
 
@@ -685,6 +730,7 @@ mod tests {
             source_session: SessionId::new(),
             confidence: 0.8,
             created_at: Utc::now(),
+            level: alfred_proto::MemoryLevel::Session,
         }
     }
 
@@ -1071,6 +1117,7 @@ mod tests {
             source_session: SessionId::new(),
             confidence: 0.9,
             created_at: chrono::Utc::now(),
+            level: alfred_proto::MemoryLevel::Session,
         };
         eng.store_auto(entry).await.unwrap();
 

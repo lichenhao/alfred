@@ -38,3 +38,6 @@ bytes = "1"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 alfred-core = { path = "../alfred-core" }
 alfred-proto = { path = "../alfred-proto" }
+
+[lints]
+workspace = true

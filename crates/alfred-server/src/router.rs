@@ -13,15 +13,12 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 use futures::StreamExt;
 use tracing::info;
 
 use alfred_proto::{AgentEvent, SessionId};
 
 use crate::session_mgr::SessionManager;
-use crate::ui_sink::ServerUiSink;
 use crate::engine::EngineHandle;
 
 /// server 共享状态
@@ -34,11 +31,12 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// 用 mock engine 构建测试用 AppState
+    /// 用 production engine 构建测试用 AppState（基于临时目录的 new_production）
     pub fn new_mock() -> Self {
+        let workdir = std::env::temp_dir();
         Self {
             session_mgr: Arc::new(SessionManager::new()),
-            engine: Arc::new(EngineHandle::new_mock()),
+            engine: Arc::new(EngineHandle::new_production(workdir)),
             goal_channels: Arc::new(dashmap::DashMap::new()),
         }
     }
@@ -159,8 +157,8 @@ async fn send_message(
     let stream: Pin<Box<dyn tokio_stream::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>> + Send>> = Box::pin(
         agent_stream.map(|result| {
             match result {
-                Ok(event) => Ok::<_, std::convert::Infallible>(
-                    sse_event("event", &serde_json::to_value(&event).unwrap_or_default())
+                Ok(envelope) => Ok::<_, std::convert::Infallible>(
+                    sse_event(envelope.r#type.as_str(), &serde_json::to_value(&envelope).unwrap_or_default())
                 ),
                 Err(_e) => Ok(sse_event("error", &serde_json::json!({"error": "agent loop error"}))),
             }
@@ -174,10 +172,12 @@ async fn send_message(
 async fn session_events(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
+    let tenant = extract_tenant(&headers);
     let session_id = SessionId(id);
-    // 从 SessionChannel 的 broadcast 订阅事件
-    let rx = state.session_mgr.get_session("default", &session_id)
+    // 从 SessionChannel 的 broadcast 订阅事件（tenant 隔离校验）
+    let rx = state.session_mgr.get_session(&tenant, &session_id)
         .map(|ch| ch.event_broadcast.subscribe());
 
     let stream: Box<dyn futures::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>> + Unpin + Send> = match rx {
@@ -186,7 +186,7 @@ async fn session_events(
                 tokio_stream::wrappers::BroadcastStream::new(rx)
                     .filter_map(|result| async move {
                         match result {
-                            Ok(event) => Some(Ok(sse_event("event", &serde_json::to_value(&event).unwrap_or_default()))),
+                            Ok(event) => Some(Ok(sse_event(event.type_name(), &serde_json::to_value(&event).unwrap_or_default()))),
                             Err(_) => None,
                         }
                     })
@@ -331,10 +331,12 @@ async fn continue_session(
             futures::pin_mut!(stream);
             while let Some(result) = stream.next().await {
                 match result {
-                    Ok(AgentEvent::Done { .. }) => break,
-                    Ok(AgentEvent::Error { .. }) => break,
+                    Ok(env) => match env.payload {
+                        AgentEvent::Done { .. } => break,
+                        AgentEvent::Error { .. } => break,
+                        _ => {}
+                    },
                     Err(_) => break,
-                    _ => {}
                 }
             }
         });
@@ -403,9 +405,9 @@ async fn create_goal(
     let description = req.description.clone();
     let _state = state.clone();
     let caps = _state.engine.caps_template.clone_for_spawn();
-    let provider = _state.engine.provider.clone();
-    let tools = _state.engine.tools.clone();
-    let router = _state.engine.router.clone();
+    let _provider = _state.engine.provider.clone();
+    let _tools = _state.engine.tools.clone();
+    let _router = _state.engine.router.clone();
     tokio::spawn(async move {
         tracing::info!(goal_id = %goal_id_clone, description = %description, "goal execution started");
 

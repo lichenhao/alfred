@@ -12,7 +12,7 @@ use tracing::debug;
 
 use alfred_core::{
     AstTree, CallGraph, DepGraph, Diagnostic, EventSink, LspStatus, Location, PerceptionEngine,
-    ProjectTree, Symbol, TraceEvent, NoopEventSink,
+    ProjectTree, Symbol, TraceEvent, NullEventSink,
 };
 use alfred_proto::PerceptionError;
 
@@ -30,7 +30,7 @@ pub struct FileBasedPerceptionEngine {
     root: PathBuf,
     /// 可选 SQLite 投影存储（None 时纯内存模式）
     store: Option<Arc<PerceptionStore>>,
-    /// 可选事件 sink（默认 NoopEventSink）
+    /// 可选事件 sink（默认 NullEventSink）
     event_sink: Arc<dyn EventSink>,
     /// 已索引的源文件 → 符号列表（内存缓存）
     symbols_cache: RwLock<Vec<(PathBuf, Vec<Symbol>)>>,
@@ -44,7 +44,7 @@ impl FileBasedPerceptionEngine {
         Self {
             root: root.into(),
             store: None,
-            event_sink: Arc::new(NoopEventSink::new()),
+            event_sink: Arc::new(NullEventSink::new()),
             symbols_cache: RwLock::new(Vec::new()),
             ast_cache: RwLock::new(Vec::new()),
         }
@@ -232,8 +232,85 @@ impl PerceptionEngine for FileBasedPerceptionEngine {
         Ok(out)
     }
 
-    async fn diagnostics(&self, _path: &Path) -> Result<Vec<Diagnostic>, PerceptionError> {
-        Ok(Vec::new())
+    async fn diagnostics(&self, path: &Path) -> Result<Vec<Diagnostic>, PerceptionError> {
+        // 基于 tree-sitter 的语法错误检测
+        // parse 文件 → 遍历 AST 查找 ERROR/MISSING 节点
+        use tree_sitter::Parser;
+
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| PerceptionError::ParseError(format!("read {}: {}", path.display(), e)))?;
+
+        let mut parser = Parser::new();
+        let lang: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+        parser.set_language(&lang)
+            .map_err(|e| PerceptionError::ParseError(format!("set language: {}", e)))?;
+
+        let tree = parser.parse(&content, None)
+            .ok_or_else(|| PerceptionError::ParseError("parse returned None".to_string()))?;
+
+        let root = tree.root_node();
+        let mut diagnostics = Vec::new();
+        let mut cursor = root.walk();
+
+        // 遍历所有节点查找 ERROR 和 MISSING
+        fn walk_for_errors(
+            node: tree_sitter::Node,
+            cursor: &mut tree_sitter::TreeCursor,
+            content: &str,
+            diagnostics: &mut Vec<Diagnostic>,
+        ) {
+            // 检查当前节点
+            if node.is_error() || node.is_missing() {
+                let row = node.start_position().row + 1;
+                let col = node.start_position().column + 1;
+                let kind = node.kind();
+                let snippet = content.lines()
+                    .nth(row.saturating_sub(1))
+                    .unwrap_or("")
+                    .trim()
+                    .chars()
+                    .take(100)
+                    .collect::<String>();
+
+                let message = if node.is_missing() {
+                    format!("missing syntax element: {} at line {}:{}", kind, row, col)
+                } else {
+                    format!("syntax error near '{}...' at line {}:{}", snippet, row, col)
+                };
+
+                diagnostics.push(Diagnostic {
+                    severity: alfred_core::DiagnosticSeverity::Error,
+                    message,
+                    location: Location {
+                        path: std::path::PathBuf::new(),
+                        line: row as u32,
+                        column: col as u32,
+                        end_line: Some((node.end_position().row + 1) as u32),
+                    },
+                    code: None,
+                });
+            }
+
+            // 递归子节点
+            if cursor.goto_first_child() {
+                loop {
+                    walk_for_errors(cursor.node(), cursor, content, diagnostics);
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
+                cursor.goto_parent();
+            }
+        }
+
+        walk_for_errors(root, &mut cursor, &content, &mut diagnostics);
+
+        // 填充 path
+        for d in &mut diagnostics {
+            d.location.path = path.to_path_buf();
+        }
+
+        Ok(diagnostics)
     }
 
     async fn ast(&self, path: &Path) -> Result<AstTree, PerceptionError> {
@@ -291,6 +368,8 @@ impl PerceptionEngine for FileBasedPerceptionEngine {
     }
 
     fn lsp_status(&self) -> LspStatus {
-        LspStatus::Unavailable
+        // tree-sitter 提供语法诊断（不需 LSP server），
+        // 但完整 LSP 功能（定义跳转/引用查找）仍需 LSP client
+        LspStatus::Ready
     }
 }

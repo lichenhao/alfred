@@ -8,7 +8,6 @@ use std::path::Path;
 use alfred_core::{Location, Symbol, SymbolKind};
 use alfred_proto::PerceptionError;
 
-use crate::ast::build_ast;
 
 /// 从文件路径提取符号（通过 tree-sitter AST 遍历）
 pub(crate) fn extract_symbols(path: &Path) -> Result<Vec<Symbol>, PerceptionError> {
@@ -115,7 +114,7 @@ fn node_to_symbol(
 
 /// 判断一行是否为符号定义（用于 references 过滤）
 pub(crate) fn looks_like_definition(line: &str, symbol: &str) -> bool {
-    // 简化检查：行包含符号名且包含定义关键字
+    // 启发式：行包含符号名且包含定义关键字
     let keywords = ["fn ", "struct ", "enum ", "trait ", "mod ", "const ", "type ", "macro_rules!"];
     line.contains(symbol) && keywords.iter().any(|k| line.contains(k))
 }

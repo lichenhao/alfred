@@ -3,7 +3,6 @@
 use std::fs;
 use std::sync::Arc;
 
-use alfred_core::{EventSink, NoopEventSink, TraceEvent};
 use alfred_perception::{FileBasedPerceptionEngine, PerceptionEngine, PerceptionStore};
 
 #[tokio::test]

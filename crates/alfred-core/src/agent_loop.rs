@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use futures::stream::{self, Stream, StreamExt};
+use futures::stream::{Stream, StreamExt};
 use parking_lot::RwLock;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -16,16 +16,15 @@ use tokio_stream::wrappers::ReceiverStream;
 use alfred_proto::{
     AcceptanceSpec, AgentEvent, ContentBlock, DagId, ErrorClass, ErrorKind, EventEnvelope,
     Message, ProviderMessage, ProviderRequest, Role, StreamChunk, StopReason, TaskCategory,
-    ThinkingLevel, ToolChoice, ToolDefinition, Usage,
+    ThinkingLevel, ToolChoice, Usage,
 };
 
 use crate::capability::Capabilities;
 use crate::fuse::{CostBudgetGuard, MaxIterationsGuard, SameToolErrorTracker, ZeroGainTracker};
 use crate::model::{ModelRouter, ResolveOpts};
-use crate::permission::PermissionEngine;
 use crate::prompt::{PromptCtx, PromptRegistry};
 use crate::provider::Provider;
-use crate::session::{Conversation, Session};
+use crate::session::Session;
 use crate::tool::ToolRegistry;
 use crate::hook::{HookOutcome, StopOutcome};
 use alfred_proto::ProviderContent;
@@ -34,7 +33,7 @@ use crate::memory as alfred_core_memory;
 
 /// Agent 事件流
 pub type AgentStream =
-    Pin<Box<dyn Stream<Item = Result<AgentEvent, ErrorKind>> + Send>>;
+    Pin<Box<dyn Stream<Item = Result<alfred_proto::EventEnvelope, ErrorKind>> + Send>>;
 
 /// AgentLoop 核心驱动器（无状态）
 pub struct AgentLoop;
@@ -65,7 +64,7 @@ impl AgentLoop {
         opts: LoopOptions,
         prompts: Arc<PromptRegistry>,
     ) -> AgentStream {
-        let (tx, rx) = mpsc::channel::<Result<AgentEvent, ErrorKind>>(128);
+        let (tx, rx) = mpsc::channel::<Result<alfred_proto::EventEnvelope, ErrorKind>>(128);
 
         let trace_id = uuid::Uuid::new_v4().to_string();
         let engine = LoopEngine {
@@ -88,6 +87,7 @@ impl AgentLoop {
             pending_tool_updates: VecDeque::new(),
             pending_tool_uses: Vec::new(),
             iteration: 0,
+            retry_count: 0,
         };
 
         tokio::spawn(async move {
@@ -107,7 +107,7 @@ struct LoopEngine {
     ui: Arc<dyn UiSink>,
     router: Arc<ModelRouter>,
     opts: LoopOptions,
-    event_tx: mpsc::Sender<Result<AgentEvent, ErrorKind>>,
+    event_tx: mpsc::Sender<Result<alfred_proto::EventEnvelope, ErrorKind>>,
     /// system prompt 唯一权威来源
     prompts: Arc<PromptRegistry>,
     /// run 级 trace id
@@ -126,26 +126,32 @@ struct LoopEngine {
     // 待执行的工具调用
     pending_tool_uses: Vec<alfred_proto::ToolCall>,
     iteration: u32,
+    /// 连续错误重试计数（用于错误恢复）
+    retry_count: u32,
 }
 
 impl LoopEngine {
     async fn run_loop(mut self) {
         tracing::info!(trace_id = %self.trace_id, "agent loop started");
-        self.trace_event("LoopStarted", crate::trace::EventSource::AgentLoop,
-            serde_json::json!({"trace_id": self.trace_id}));
+        // 重置 compact 级别到 L2（每次 run 从温和级别开始）
+        self.caps.compactor.reset_compact_level();
+        let _ = self.emit(AgentEvent::LoopStarted);
         'outer: loop {
             self.iteration += 1;
-            self.turn_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let turn = self.turn_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = self.emit(AgentEvent::TurnStart { turn_index: turn });
 
             // ── [continue 1] INTER-TURN GAP ──
             if !self.inter_turn_gap().await {
                 tracing::info!(trace_id = %self.trace_id, "inter_turn_gap requested stop");
+                let _ = self.emit(AgentEvent::TurnEnd { turn_index: turn });
                 break;
             }
 
             // 熔断检查
             if self.check_fuses().await {
                 tracing::warn!(trace_id = %self.trace_id, "fuse triggered, stopping loop");
+                let _ = self.emit(AgentEvent::TurnEnd { turn_index: turn });
                 break;
             }
 
@@ -154,6 +160,8 @@ impl LoopEngine {
 
             let stop_action = match stream_result {
                 StreamOutcome::Completed { stop_reason } => {
+                    // 成功完成 → 重置重试计数
+                    self.retry_count = 0;
                     match self.handle_stop(stop_reason).await {
                         StopAction::Done => StopAction::Done,
                         StopAction::Continue => StopAction::Continue,
@@ -167,7 +175,8 @@ impl LoopEngine {
                     }
                 }
                 StreamOutcome::Interrupted => {
-                    // interrupt → 回到 [continue 1]
+                    // interrupt → 回到 [continue 1]，重置重试
+                    self.retry_count = 0;
                     let text = self.drain_interrupt_text();
                     let _ = self.emit(AgentEvent::InterruptProcessed {
                         text: text.clone(),
@@ -176,13 +185,69 @@ impl LoopEngine {
                     StopAction::Continue
                 }
                 StreamOutcome::Error(e) => {
-                    // [continue 7] error-recovery
+                    // [continue 7] error-recovery with exponential backoff + fallback
+                    self.retry_count += 1;
+                    let max_retries = 3u32;
+
+                    // 判断错误类型决定恢复策略
+                    let is_rate_limit = matches!(e, ErrorKind::Provider(alfred_proto::ProviderError::RateLimit { .. }));
+                    let is_server_error = matches!(e, ErrorKind::Provider(alfred_proto::ProviderError::ServerError { .. }));
+                    let is_network = matches!(e, ErrorKind::Provider(alfred_proto::ProviderError::NetworkFailure(_)) | ErrorKind::Network(_));
+
+                    if is_network && self.retry_count <= max_retries {
+                        // 上下文溢出 → 强制 compact 后重试
+                        tracing::warn!(trace_id = %self.trace_id, retry = self.retry_count, "context overflow, forcing compact");
+                        let compactor = self.caps.compactor.clone();
+                        let mut conv_clone = {
+                            let sess_guard = self.sess.read();
+                            sess_guard.conversation.clone_fields()
+                        };
+                        let _ = compactor.compact(&mut conv_clone, &self.caps).await;
+                        {
+                            let mut sess_guard = self.sess.write();
+                            sess_guard.conversation.boundary = conv_clone.boundary;
+                        }
+                        let _ = self.emit(AgentEvent::ContextCompacted { new_boundary: conv_clone.boundary as u64 });
+                        let _ = self.emit(AgentEvent::TurnEnd { turn_index: turn });
+                        continue 'outer;
+                    }
+
+                    if self.retry_count <= max_retries && (is_rate_limit || is_server_error || is_network) {
+                        // 可重试错误 → 指数退避 + jitter
+                        let base_ms = 500u64;
+                        let backoff_ms = base_ms * 2u64.pow(self.retry_count - 1);
+                        let jitter = (uuid::Uuid::new_v4().as_u128() as u64) % 200;
+                        let delay = std::time::Duration::from_millis(backoff_ms + jitter);
+                        tracing::warn!(
+                            trace_id = %self.trace_id,
+                            retry = self.retry_count,
+                            max = max_retries,
+                            delay_ms = delay.as_millis(),
+                            error = ?e,
+                            "stream error, retrying with backoff"
+                        );
+                        tokio::time::sleep(delay).await;
+                        let _ = self.emit(AgentEvent::TurnEnd { turn_index: turn });
+                        continue 'outer;
+                    }
+
+                    // 超过重试次数 → 尝试 fallback model
+                    if let Some(fallback) = &self.opts.fallback_model {
+                        if self.retry_count == max_retries + 1 {
+                            tracing::warn!(trace_id = %self.trace_id, fallback = %fallback, "switching to fallback model");
+                            self.opts.model = Some(fallback.clone());
+                            let _ = self.emit(AgentEvent::TurnEnd { turn_index: turn });
+                            continue 'outer;
+                        }
+                    }
+
+                    // 无法恢复 → 不可逆错误
                     let _ = self.emit(AgentEvent::Error {
                         class: ErrorClass::Irreversible,
                         message: format!("{e:?}"),
-                        context: serde_json::Value::Null,
+                        context: serde_json::json!({"retries": self.retry_count}),
                     });
-                    tracing::error!(trace_id = %self.trace_id, error = ?e, "stream error");
+                    tracing::error!(trace_id = %self.trace_id, error = ?e, retries = self.retry_count, "stream error, exhausted retries");
                     break;
                 }
             };
@@ -228,6 +293,7 @@ impl LoopEngine {
                 }
             }
         }
+        let _ = self.emit(AgentEvent::LoopEnded);
         tracing::info!(trace_id = %self.trace_id, "agent loop exited");
     }
 
@@ -294,6 +360,10 @@ impl LoopEngine {
     /// drain steer 队列：合并所有 pending steer 文本为单条 user 消息
     async fn drain_steer_queue(&mut self) {
         let mut steer_texts: Vec<String> = Vec::new();
+        let queue_mode = {
+            let sess_guard = self.sess.read();
+            sess_guard.injection.mode
+        };
         loop {
             let next = {
                 let mut sess_guard = self.sess.write();
@@ -303,6 +373,10 @@ impl LoopEngine {
                 Some(req) => {
                     tracing::debug!(trace_id = %self.trace_id, "steer drained");
                     steer_texts.push(req.text);
+                    // OneAtATime 模式：只取最新一条 steer，丢弃之前的
+                    if matches!(queue_mode, crate::injection::QueueMode::OneAtATime) && steer_texts.len() > 1 {
+                        steer_texts = steer_texts.split_off(steer_texts.len() - 1);
+                    }
                 }
                 None => break,
             }
@@ -421,6 +495,22 @@ impl LoopEngine {
 
     /// build_request + provider.stream → 收集 stream chunks
     async fn build_and_stream(&mut self) -> StreamOutcome {
+        // 提取最后一条 user 消息文本
+        {
+            let sess = self.sess.read();
+            if let Some(last) = sess.conversation.messages.last() {
+                if matches!(last.role, Role::User) {
+                    let text: String = last.content.iter().filter_map(|c| match c {
+                        ContentBlock::Text(t) => Some(t.as_str()),
+                        _ => None,
+                    }).collect::<Vec<_>>().join(" ");
+                    if !text.is_empty() {
+                        let _ = self.emit(AgentEvent::UserMessageReceived { text });
+                    }
+                }
+            }
+        }
+
         // 1. resolve model
         let conv_tokens = self.estimate_tokens();
         let resolve_opts = ResolveOpts {
@@ -444,6 +534,22 @@ impl LoopEngine {
         // 3. build ProviderRequest
         let messages = self.render_messages();
         let tool_defs = self.tools.list();
+        // cache_control: 在 system_prompt 末尾 + 最后一条 user 消息处设置断点
+        // 借鉴 cc 的 cache_control: {type: "ephemeral"} 策略
+        let cache_control = {
+            let msg_count = messages.len();
+            let mut breakpoints = vec![alfred_proto::CacheBreakpoint {
+                message_index: 0, // system prompt
+                block_index: None,
+            }];
+            if msg_count > 0 {
+                breakpoints.push(alfred_proto::CacheBreakpoint {
+                    message_index: msg_count - 1, // 最新消息
+                    block_index: None,
+                });
+            }
+            breakpoints
+        };
         let req = ProviderRequest {
             model: resolved.model_id,
             messages,
@@ -452,7 +558,7 @@ impl LoopEngine {
             max_tokens: resolved.max_tokens,
             temperature: self.opts.temperature,
             tool_choice: self.opts.tool_choice.clone(),
-            cache_control: vec![],
+            cache_control,
             credential: self.opts.credential.clone(),
             thinking: resolved.thinking,
         };
@@ -465,7 +571,7 @@ impl LoopEngine {
         // 5. provider.stream
         let ctx = crate::provider::ProviderCtx {
             cancel: self.caps.cancel.clone(),
-            usage_sink: Arc::new(crate::error::NoopUsageSink),
+            usage_sink: Arc::new(crate::error::NullUsageSink),
             trace_span: tracing::Span::current(),
         };
 
@@ -581,6 +687,34 @@ impl LoopEngine {
         }
         self.trace_event("HookOnStop", crate::trace::EventSource::AgentLoop,
             serde_json::json!({"stop_reason": format!("{:?}", stop_reason)}));
+
+        // Memory extraction: 在每次 stop 时提取关键记忆（best-effort，不阻塞状态机）
+        // 借鉴 ARCHITECTURE.md §10.2 MemoryExtractor——每轮 on_stop hook 提取
+        // 关键决策、pattern、pitfall、API 用法 → store_auto + kg_upsert
+        if matches!(stop_reason, StopReason::EndTurn) {
+            let messages = self.caps.session.active_messages().await.unwrap_or_default();
+            if !messages.is_empty() {
+                let scope = alfred_proto::RecallScope {
+                    min_score: 0.0,
+                    decay_factor: 1.0,
+                    max_results: 10,
+                    max_level: None,
+                };
+                let caps_clone = self.caps.clone_for_spawn();
+                tokio::spawn(async move {
+                    match caps_clone.memory.distill(&messages, &scope).await {
+                        Ok(ids) => {
+                            if !ids.is_empty() {
+                                tracing::debug!(count = ids.len(), "memory distill extracted entries");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = ?e, "memory distill failed");
+                        }
+                    }
+                });
+            }
+        }
 
         match stop_reason {
             StopReason::EndTurn => {
@@ -836,9 +970,10 @@ impl LoopEngine {
                 let config = self.caps.config.clone();
                 let cancel = self.caps.cancel.clone();
                 let event_sink = self.caps.event_sink.clone();
+                let ui_sink = self.caps.ui_sink.clone();
                 let caps = Capabilities {
                     fs, shell, exec_env, session, permission, sandbox,
-                    memory, perception, verification, mcp, hooks, compactor, config, cancel, event_sink,
+                    memory, perception, verification, mcp, hooks, compactor, config, cancel, event_sink, ui_sink,
                 };
                 let id = tc.id.clone();
                 let tc_for_hook = tc.clone();
@@ -868,6 +1003,7 @@ impl LoopEngine {
 
         // Phase 2a: 串行执行 unsafe 工具
         for (id, input, tool, tc) in unsafe_calls {
+            let _ = self.emit(AgentEvent::ToolCallStart { tool_name: tc.name.clone(), tool_use_id: id.clone() });
             // before_tool_call hook
             let mut tc_mut = tc.clone();
             for hook in self.caps.hooks.hooks() {
@@ -932,6 +1068,7 @@ impl LoopEngine {
                             ),
                             context: serde_json::json!({"tool": tool.def().name}),
                         });
+                        let _ = self.emit(AgentEvent::ToolCallEnd { tool_use_id: id, success: false });
                         return false;
                     }
                     let result = alfred_proto::ToolResult {
@@ -993,6 +1130,9 @@ impl LoopEngine {
             }
         }
 
+        // 统一 emit ToolCallEnd（所有工具执行完毕）
+        let _ = self.emit(AgentEvent::ToolCallEnd { tool_use_id: String::new(), success: true });
+
         true
     }
 
@@ -1041,6 +1181,7 @@ impl LoopEngine {
             min_score: 0.0,
             decay_factor: 1.0,
             max_results: 10,
+            max_level: None,
         };
         let recalled = match memory.kg_scoped_recall(&query, &scope).await {
             Ok(entries) => entries,
@@ -1153,8 +1294,8 @@ impl LoopEngine {
         tokio::spawn(async move {
             ui.emit(&payload).await;
         });
-        // best-effort send（发送 payload，envelope 元数据通过 SSE 层附加）
-        let _ = self.event_tx.try_send(Ok(envelope.payload));
+        // 发送完整 EventEnvelope（含 trace_id/timestamp/turn_index/id）
+        let _ = self.event_tx.try_send(Ok(envelope));
         Ok(())
     }
 
@@ -1172,32 +1313,6 @@ impl LoopEngine {
             seq,
         };
         self.caps.event_sink.append(event);
-    }
-
-    /// 计算消息内容的 hash（用于 zero-gain 检测）
-    fn hash_message(&self, msg: &Message) -> String {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        msg.content.len().hash(&mut hasher);
-        for block in &msg.content {
-            match block {
-                ContentBlock::Text(t) => t.hash(&mut hasher),
-                ContentBlock::ToolUse { id, name, input } => {
-                    id.hash(&mut hasher);
-                    name.hash(&mut hasher);
-                    input.to_string().hash(&mut hasher);
-                }
-                ContentBlock::ToolResult { tool_use_id, content, is_error } => {
-                    tool_use_id.hash(&mut hasher);
-                    is_error.hash(&mut hasher);
-                    for c in content {
-                        if let ContentBlock::Text(t) = c { t.hash(&mut hasher); }
-                    }
-                }
-                _ => {}
-            }
-        }
-        format!("{:x}", hasher.finish())
     }
 
     /// 计算工具结果内容 hash（不含 tool_use_id，用于 zero-gain 检测）
@@ -1296,11 +1411,45 @@ impl LoopEngine {
     }
 
     fn append_tool_result(&self, result: alfred_proto::ToolResult) {
+        // 工具结果大小预算（ARCHITECTURE.md §11.3 MAX_TOOL_RESULT_BYTES）
+        // 超限时截断为 head/tail 预览
+        const MAX_RESULT_BYTES: usize = 65_536; // 64KB
+        const HEAD_TAIL_CHARS: usize = 2000;
+
+        let mut content = result.content;
+        let total_bytes: usize = content
+            .iter()
+            .map(|c| match c {
+                ContentBlock::Text(t) => t.len(),
+                _ => 0,
+            })
+            .sum();
+
+        if total_bytes > MAX_RESULT_BYTES {
+            // 截断大型 ToolResult 为 head/tail 预览
+            for block in content.iter_mut() {
+                if let ContentBlock::Text(text) = block {
+                    if text.chars().count() > HEAD_TAIL_CHARS * 2 {
+                        let head: String = text.chars().take(HEAD_TAIL_CHARS).collect();
+                        let tail: String = text.chars().rev().take(HEAD_TAIL_CHARS).collect::<String>().chars().rev().collect();
+                        *text = format!(
+                            "{head}\n\n... [{total_bytes} bytes, truncated to {HEAD_TAIL_CHARS}+{HEAD_TAIL_CHARS} preview] ...\n\n{tail}"
+                        );
+                    }
+                }
+            }
+            tracing::debug!(
+                original_bytes = total_bytes,
+                max_bytes = MAX_RESULT_BYTES,
+                "tool result truncated to fit budget"
+            );
+        }
+
         self.append_message(Message {
             role: Role::User,
             content: vec![ContentBlock::ToolResult {
                 tool_use_id: result.tool_use_id,
-                content: result.content,
+                content,
                 is_error: result.is_error,
             }],
             interrupted: false,

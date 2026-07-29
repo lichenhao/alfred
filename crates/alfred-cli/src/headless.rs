@@ -16,9 +16,13 @@ pub async fn run_headless(args: &CliArgs) -> Result<()> {
     let prompt = args.prompt.as_ref()
         .ok_or_else(|| anyhow::anyhow!("headless mode requires --prompt"))?;
 
+    // 从 ~/.alfred/config.toml 加载本地 LLM 配置
+    let llm_config = load_llm_config();
+    let default_model = llm_config.as_ref().map(|c| c.model.clone()).unwrap_or_else(|| "sonnet".to_string());
+
     let model = args.model.as_ref()
         .map(|s| s.as_str())
-        .unwrap_or("sonnet");
+        .unwrap_or(&default_model);
 
     info!("headless mode: model={}, prompt={}", model, prompt);
 
@@ -45,11 +49,31 @@ pub async fn run_headless(args: &CliArgs) -> Result<()> {
     };
     use tokio_util::sync::CancellationToken;
 
-    // provider (AnthropicProvider from env or explicit key)
-    let provider: Arc<dyn alfred_core::Provider> = Arc::new(
-        alfred_infra::AnthropicProvider::from_env()
-            .unwrap_or_else(|| alfred_infra::AnthropicProvider::new())
-    );
+    // provider — 从配置文件构造，或 fallback 到环境变量
+    let provider: Arc<dyn alfred_core::Provider> = match &llm_config {
+        Some(cfg) => {
+            let p = if cfg.auth_mode == "bearer" {
+                alfred_infra::AnthropicProvider::with_bearer_auth(&cfg.base_url)
+            } else {
+                alfred_infra::AnthropicProvider::with_base_url(&cfg.base_url)
+            };
+            let p = if let Some(ref pid) = cfg.profile_id { p.with_profile_id(pid) } else { p };
+            Arc::new(p)
+        }
+        None => Arc::new(
+            alfred_infra::AnthropicProvider::from_env()
+                .unwrap_or_else(|| alfred_infra::AnthropicProvider::new())
+        ),
+    };
+
+    // LoopOptions — 注入 credential
+    let mut opts = LoopOptions::with_defaults();
+    if let Some(ref cfg) = llm_config {
+        opts.model = Some(cfg.model.clone());
+        opts.credential = load_token(cfg)
+            .map(|token| alfred_proto::Credential::OAuth { token, refresh_token: None })
+            .unwrap_or(alfred_proto::Credential::None);
+    }
 
     // tool registry — 注册全部内置工具
     let tools = Arc::new(ToolRegistry::new());
@@ -91,6 +115,18 @@ pub async fn run_headless(args: &CliArgs) -> Result<()> {
         complexity_routing: ComplexityRouting { enabled: false, assessor: ComplexityAssessor::Heuristic, rules: vec![] },
         subagent_model: SubagentModelPolicy::Inherit,
     }));
+
+    // AgentTool — 注册带依赖的版本（可实际 spawn 子 agent）
+    {
+        use alfred_tools::AgentTool;
+        let agent_tool = AgentTool::new_with_deps(
+            provider.clone(),
+            router.clone(),
+            prompts.clone(),
+            tools.clone(),
+        );
+        tools.register("Agent", Arc::new(agent_tool));
+    }
 
     // channels for injection (tx 端保留供未来 steer/followup 使用)
     let (steer_tx, steer_rx) = tokio::sync::mpsc::channel::<injection::SteerRequest>(16);
@@ -149,14 +185,14 @@ pub async fn run_headless(args: &CliArgs) -> Result<()> {
     // run AgentLoop with prompts
     let mut stream = AgentLoop::run_with_prompts(
         sess, provider, tools, caps, ui, router,
-        LoopOptions::with_defaults(), prompts,
+        opts, prompts,
     );
 
     use tokio_stream::StreamExt;
     while let Some(result) = stream.next().await {
         match result {
-            Ok(event) => {
-                if let AgentEvent::MessageDelta { text } = event {
+            Ok(envelope) => {
+                if let AgentEvent::MessageDelta { text } = envelope.payload {
                     print!("{}", text);
                 }
             }
@@ -211,24 +247,24 @@ impl UiSink for StdoutUiSink {
     }
 }
 
-/// Build minimal caps for headless mode
+/// Build caps for headless mode — 使用真实实现
 fn build_headless_caps(
     steer_rx: tokio::sync::mpsc::Receiver<alfred_core::injection::SteerRequest>,
     fu_rx: tokio::sync::mpsc::Receiver<String>,
     nt_rx: tokio::sync::mpsc::Receiver<String>,
-    cancel: tokio_util::sync::CancellationToken,
+    _cancel: tokio_util::sync::CancellationToken,
 ) -> Capabilities {
     use std::sync::Arc;
     use async_trait::async_trait;
     use tokio_util::sync::CancellationToken;
     use alfred_core::{
         ConfigSource, ExecutionEnv, FileSystem, FsError, FileMetadata,
-        PermissionEngine, PermissionError, PermissionRequest, PermissionRule,
-        SandboxEngine, SandboxProfile, SandboxError, SessionHandle, SessionMode,
+        SessionHandle, SessionMode,
         Shell, ShellKind, ShellOpts, ShellOutput, ShellError, SessionError,
-        injection,
+        injection, MemoryEngine,
+        EmptyMcpRegistry, NullEventSink,
     };
-    use alfred_proto::{Message, PermissionDecision};
+    use alfred_proto::Message;
 
     struct LocalFs;
     #[async_trait]
@@ -308,38 +344,37 @@ fn build_headless_caps(
         }
     }
 
-    struct HeadlessSess {
+    /// In-memory session handle — 真实存储消息，支持多轮对话
+    struct InMemorySess {
         id: alfred_proto::SessionId,
+        messages: parking_lot::RwLock<Vec<Message>>,
+        mode: parking_lot::RwLock<SessionMode>,
         injection: alfred_core::injection::InjectionChannels,
     }
     #[async_trait]
-    impl SessionHandle for HeadlessSess {
+    impl SessionHandle for InMemorySess {
         fn id(&self) -> &alfred_proto::SessionId { &self.id }
-        async fn append_message(&self, _m: Message) -> Result<usize, SessionError> { Ok(0) }
-        async fn active_messages(&self) -> Result<Vec<Message>, SessionError> { Ok(vec![]) }
-        async fn estimate_tokens(&self) -> Result<u32, SessionError> { Ok(0) }
-        fn mode(&self) -> SessionMode { SessionMode::Normal }
-        async fn set_mode(&self, _m: SessionMode) {}
-        fn injection(&self) -> &alfred_core::injection::InjectionChannels { &self.injection }
-    }
-
-    struct AllowAllPerm;
-    #[async_trait]
-    impl PermissionEngine for AllowAllPerm {
-        async fn check(&self, _r: &PermissionRequest, _c: &Capabilities) -> Result<PermissionDecision, PermissionError> {
-            Ok(PermissionDecision::Allow)
+        async fn append_message(&self, m: Message) -> Result<usize, SessionError> {
+            let mut msgs = self.messages.write();
+            msgs.push(m);
+            Ok(msgs.len())
         }
-        fn add_rule(&self, _r: PermissionRule) {}
-        fn rules(&self) -> &[PermissionRule] { &[] }
-    }
-
-    struct NoopSandbox;
-    #[async_trait]
-    impl SandboxEngine for NoopSandbox {
-        async fn validate_path(&self, _p: &std::path::Path, _m: alfred_core::AccessMode) -> Result<(), SandboxError> { Ok(()) }
-        async fn validate_command(&self, _c: &alfred_core::CommandSpec) -> Result<(), SandboxError> { Ok(()) }
-        async fn validate_network(&self, _h: &str) -> Result<(), SandboxError> { Ok(()) }
-        fn platform_profile(&self) -> SandboxProfile { SandboxProfile::None }
+        async fn active_messages(&self) -> Result<Vec<Message>, SessionError> {
+            Ok(self.messages.read().clone())
+        }
+        async fn estimate_tokens(&self) -> Result<u32, SessionError> {
+            let msgs = self.messages.read();
+            let chars: usize = msgs.iter().map(|m| {
+                m.content.iter().map(|c| match c {
+                    alfred_proto::ContentBlock::Text(t) => t.len(),
+                    _ => 8,
+                }).sum::<usize>()
+            }).sum();
+            Ok((chars as f64 / 4.0) as u32)
+        }
+        fn mode(&self) -> SessionMode { self.mode.read().clone() }
+        async fn set_mode(&self, m: SessionMode) { *self.mode.write() = m; }
+        fn injection(&self) -> &alfred_core::injection::InjectionChannels { &self.injection }
     }
 
     struct EmptyConfig;
@@ -347,12 +382,14 @@ fn build_headless_caps(
         fn get(&self, _k: &str) -> Option<serde_json::Value> { None }
     }
 
-    Capabilities::minimal(
+    Capabilities::builder(
         Arc::new(LocalFs),
         Arc::new(LocalShell),
         Arc::new(LocalExecEnv),
-        Arc::new(HeadlessSess {
+        Arc::new(InMemorySess {
             id: alfred_proto::SessionId::new(),
+            messages: parking_lot::RwLock::new(vec![]),
+            mode: parking_lot::RwLock::new(SessionMode::Normal),
             injection: injection::InjectionChannels {
                 steer: steer_rx,
                 interrupt: CancellationToken::new(),
@@ -362,28 +399,101 @@ fn build_headless_caps(
                 steer_propagation: injection::SteerPropagation::None,
             },
         }),
-        Arc::new(AllowAllPerm),
-        Arc::new(NoopSandbox),
+        Arc::new(alfred_permission::DefaultPermissionEngine::new()),
+        Arc::new(alfred_sandbox::DefaultSandboxEngine::new(alfred_sandbox::SandboxConfig::default())),
+        Arc::new(alfred_memory::InMemoryMemoryEngine::new()) as Arc<dyn MemoryEngine>,
+        Arc::new(alfred_perception::FileBasedPerceptionEngine::new(".")),
+        Arc::new(alfred_verification::DefaultVerificationEngine::new()),
+        Arc::new(EmptyMcpRegistry),
+        Arc::new(alfred_memory::SimpleCompactor::default()) as Arc<dyn alfred_core::Compactor>,
         Arc::new(EmptyConfig),
+        Arc::new(NullEventSink::new()),
     )
 }
 
-/// Run server mode
-pub async fn run_server(port: u16) -> Result<()> {
-    info!("server mode: port={}", port);
+// ═══════════════════════════════════════════════════════════════
+// 本地 LLM 配置 — 从 ~/.alfred/config.toml 读取
+// ═══════════════════════════════════════════════════════════════
 
-    use std::sync::Arc;
-    use alfred_server::{create_router, SessionManager, EngineHandle};
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct LlmConfig {
+    pub base_url: String,
+    pub model: String,
+    #[serde(default = "default_auth_mode")]
+    pub auth_mode: String,
+    #[serde(default = "default_token_env")]
+    pub token_env: String,
+    pub profile_id: Option<String>,
+}
 
-    let state = alfred_server::AppState::new_mock();
-    let router = create_router(state);
+fn default_auth_mode() -> String { "bearer".to_string() }
+fn default_token_env() -> String { "ALFRED_LLM_TOKEN".to_string() }
 
-    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
-    info!("server listening on port {}", port);
+#[derive(Debug, serde::Deserialize)]
+struct ConfigFile {
+    llm: LlmConfig,
+}
 
-    axum::serve(listener, router).await?;
+pub fn alfred_home() -> std::path::PathBuf {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_default();
+    std::path::Path::new(&home).join(".alfred")
+}
 
-    Ok(())
+/// 候选配置文件路径（按优先级）
+pub fn config_candidates() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    // 1. 项目 .alfred/config.local.toml（本地调试，gitignore）
+    if let Ok(manifest) = std::env::current_exe() {
+        // 从 binary 位置向上找 .alfred 目录
+        let mut dir = manifest.parent();
+        while let Some(d) = dir {
+            let candidate = d.join(".alfred");
+            if candidate.is_dir() {
+                paths.push(candidate.join("config.local.toml"));
+                paths.push(candidate.join("config.toml"));
+                break;
+            }
+            dir = d.parent();
+        }
+    }
+    // 2. ~/.alfred/config.toml
+    paths.push(alfred_home().join("config.toml"));
+    paths
+}
+
+pub fn load_llm_config() -> Option<LlmConfig> {
+    for path in config_candidates() {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(config) = toml::from_str::<ConfigFile>(&content) {
+                return Some(config.llm);
+            }
+        }
+    }
+    None
+}
+
+/// 从环境变量或 metacode auth.json 读取 token
+pub fn load_token(config: &LlmConfig) -> Option<String> {
+    // 1. 环境变量
+    if let Ok(v) = std::env::var(&config.token_env) {
+        if !v.is_empty() {
+            return Some(v);
+        }
+    }
+    // 2. metacode auth.json（本地调试回退）
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()?;
+    let auth_path = std::path::Path::new(&home).join(".metacode").join("auth.json");
+    let content = std::fs::read_to_string(&auth_path).ok()?;
+    let auth: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let token = auth.get("tokens")
+        .and_then(|t| t.get("access_token"))
+        .and_then(|v| v.as_str())?
+        .to_string();
+    if !token.is_empty() { Some(token) } else { None }
 }
 
 #[cfg(test)]

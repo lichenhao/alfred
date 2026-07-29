@@ -3,14 +3,12 @@
 //! Session 是 agent 状态的根容器。Conversation 管理消息历史和 compact 投影。
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use parking_lot::RwLock;
 
 use alfred_proto::{
-    AcceptanceSpec, DagId, Message, SessionConfig, SessionError, SessionId, SessionMeta,
+    DagId, Message, SessionConfig, SessionError, SessionId, SessionMeta,
     SessionMode, SessionModeSnapshot, SuspendInfo, Usage,
 };
 
@@ -192,7 +190,7 @@ impl SerializableSession {
                 },
                 SessionModeSnapshot::Suspended => {
                     // 恢复 Suspended 模式，使用持久化的 SuspendInfo
-                    // 若无 SuspendInfo，构造一个最小的占位
+                    // 若无 SuspendInfo，构造一个最小状态以恢复执行
                     let info = self.suspend_info.clone().unwrap_or(SuspendInfo {
                         session_id: SessionId(self.id.clone()),
                         turn: 0,

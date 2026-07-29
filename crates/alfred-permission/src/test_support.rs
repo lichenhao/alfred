@@ -159,14 +159,20 @@ pub fn noop_caps() -> Capabilities {
         injection,
     });
 
-    Capabilities::minimal(
+    Capabilities::builder(
         Arc::new(NoopFs),
         Arc::new(NoopShell),
         Arc::new(NoopExecEnv),
         session,
         Arc::new(NoopPermissionEngine),
         Arc::new(NoopSandbox),
+        Arc::new(alfred_memory::InMemoryMemoryEngine::new()) as Arc<dyn alfred_core::MemoryEngine>,
+        Arc::new(alfred_core::NoopPerceptionEngine),
+        Arc::new(alfred_core::NoopVerificationEngine),
+        Arc::new(alfred_core::EmptyMcpRegistry),
+        Arc::new(alfred_memory::SimpleCompactor::default()) as Arc<dyn alfred_core::Compactor>,
         Arc::new(NoopConfig),
+        Arc::new(alfred_core::NullEventSink::new()),
     )
 }
 

@@ -556,7 +556,7 @@ pub fn defaults_value() -> serde_json::Value {
     AlfredConfig::defaults()
 }
 
-/// 用于 HashMap 字段（如 task_routing）的空默认占位，避免序列化 panic。
+/// 用于 HashMap 字段（如 task_routing）的空默认值，避免序列化 panic。
 pub fn empty_task_routing() -> HashMap<String, String> {
     HashMap::new()
 }

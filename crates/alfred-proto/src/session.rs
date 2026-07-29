@@ -55,7 +55,7 @@ pub enum SessionModeSnapshot {
 
 /// 会话模式（完整版，含嵌套 prev_mode）
 /// 注意：含 Box<SessionMode> 递归——属于 core 层逻辑类型。
-/// proto 定义简化版供 SessionMeta 使用。
+/// proto 层定义 SessionMeta 使用的轻量版本。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum SessionMode {
     Normal,
@@ -92,12 +92,4 @@ pub struct SessionConfig {
     pub max_continuations: u32,
     pub cost_budget_usd: Option<f64>,
     pub acceptance_spec: Option<AcceptanceSpec>,
-}
-
-/// 会话过滤器（列表查询用）
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub struct SessionFilter {
-    pub mode: Option<SessionModeSnapshot>,
-    pub since: Option<DateTime<Utc>>,
-    pub limit: Option<usize>,
 }

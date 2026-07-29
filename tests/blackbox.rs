@@ -12,12 +12,12 @@ use std::sync::Arc;
 use harness::*;
 
 use alfred_core::{
-    AcceptanceCheck, Capabilities, EventSink, MemoryEngine, NoopEventSink, PerceptionEngine,
+    AcceptanceCheck, Capabilities, EventSink, MemoryEngine, NullEventSink, PerceptionEngine,
     PromptConfig, PromptCtx, PromptRegistry, SandboxEngine, TraceEvent,
     register_default_sections,
 };
 use alfred_proto::{
-    CommittedPlan, ContentBlock, DagId, MemoryEntry, MemoryId, MemoryKind, PlanStep,
+    CommittedPlan, ContentBlock, DagId, MemoryEntry, MemoryId, MemoryKind, MemoryLevel, PlanStep,
     ProposedPlan, RecallScope, SessionId, TaskStatus,
 };
 
@@ -115,6 +115,7 @@ async fn blackbox_memory_inmemory_store_recall() {
         source_session: SessionId::new(),
         confidence: 0.9,
         created_at: chrono::Utc::now(),
+        level: MemoryLevel::Session,
     };
     let stored_id = eng.store_auto(entry).await.unwrap();
 
@@ -122,6 +123,7 @@ async fn blackbox_memory_inmemory_store_recall() {
         min_score: 0.0,
         decay_factor: 1.0,
         max_results: 10,
+        max_level: None,
     };
     let results = eng.recall_auto("tree-sitter AST", &scope).await.unwrap();
     assert!(!results.is_empty());
@@ -141,6 +143,7 @@ async fn blackbox_memory_sqlite_store_recall() {
         source_session: SessionId::new(),
         confidence: 0.85,
         created_at: chrono::Utc::now(),
+        level: MemoryLevel::Session,
     };
     eng.store_auto(entry).await.unwrap();
 
@@ -148,6 +151,7 @@ async fn blackbox_memory_sqlite_store_recall() {
         min_score: 0.0,
         decay_factor: 1.0,
         max_results: 10,
+        max_level: None,
     };
     let results = eng.recall_auto("WAL crash", &scope).await.unwrap();
     assert!(!results.is_empty());
@@ -173,6 +177,7 @@ async fn blackbox_memory_sqlite_kg_upsert_recall() {
         min_score: 0.0,
         decay_factor: 1.0,
         max_results: 10,
+        max_level: None,
     };
     let results = eng.kg_scoped_recall("tree-sitter parsing", &scope).await.unwrap();
     assert!(!results.is_empty());
@@ -440,10 +445,10 @@ fn blackbox_event_sourcing_full_chain() {
     assert_eq!(events[1].parent_span_id.as_ref().unwrap(), "span-1");
 }
 
-/// 黑盒测试 17：NoopEventSink 不 panic
+/// 黑盒测试 17：NullEventSink 不 panic
 #[test]
 fn blackbox_event_sink_noop() {
-    let sink = NoopEventSink::with_trace_id("noop-trace".to_string());
+    let sink = NullEventSink::with_trace_id("noop-trace".to_string());
     assert_eq!(sink.current_trace_id(), "noop-trace");
 
     sink.append(TraceEvent {
@@ -526,7 +531,7 @@ async fn blackbox_swarm_commander_allows_all() {
 // 9. Capabilities — 构建 + clone_for_spawn
 // ═══════════════════════════════════════════════════════════════
 
-/// 黑盒测试 20：Capabilities::minimal + clone_for_spawn 共享 Arc
+/// 黑盒测试 20：Capabilities::builder + clone_for_spawn 共享 Arc
 #[test]
 fn blackbox_capabilities_clone_for_spawn() {
     let caps = build_test_caps();

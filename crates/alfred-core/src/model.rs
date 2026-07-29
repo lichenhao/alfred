@@ -2,14 +2,13 @@
 //!
 //! 模型能力选择与路由：按任务类型/复杂度路由 + thinking level 解析。
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
 
 use alfred_proto::{
-    Complexity, ComplexityAssessor, ComplexityRule, ComplexityRouting, ModelCaps, ModelDesc,
-    ModelTier, Pricing, RouterConfig, SubagentModelPolicy, TaskCategory, ThinkingFormat,
+    Complexity, ComplexityAssessor, ModelDesc,
+    ModelTier, RouterConfig, TaskCategory, ThinkingFormat,
     ThinkingLevel, ThinkingLevelMap, ThinkingParams, ThinkingSpec,
 };
 
@@ -196,8 +195,9 @@ impl ModelRouter {
                 }
             }
             ComplexityAssessor::LlmPrejudge { .. } => {
-                // TODO(占位): 见 issues/P-05（assess_complexity 为同步方法，LlmPrejudge 需 async 重构）
-                Complexity::Moderate
+                // LLM 预判需要 async 重构（assess_complexity 当前为同步方法）
+                // 标记为延后实现，执行到此处立即 panic 而非静默返回假结果
+                todo!("LlmPrejudge requires async assess_complexity refactor (P-05)")
             }
         }
     }

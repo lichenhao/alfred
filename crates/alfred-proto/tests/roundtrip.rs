@@ -313,6 +313,7 @@ fn test_memory_types_roundtrip() {
         source_session: SessionId::new(),
         confidence: 0.95,
         created_at: Utc::now(),
+        level: MemoryLevel::Session,
     };
     json_roundtrip(&entry);
     bincode_roundtrip(&entry);

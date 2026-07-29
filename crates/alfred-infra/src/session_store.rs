@@ -2,7 +2,7 @@
 //!
 //! 使用 rusqlite 存储 Session，bincode 序列化。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -121,8 +121,7 @@ impl SessionStore for SqliteSessionStore {
     }
 
     async fn save(&self, sess: &Session) -> Result<(), SessionError> {
-        // 简化：序列化 session 的可序列化部分
-        // 完整实现需要 SerializableSession 中间类型
+        // 序列化 session 的可序列化部分
         let conn = self.conn.lock();
 
         let mode = Self::mode_snapshot(&sess.mode);

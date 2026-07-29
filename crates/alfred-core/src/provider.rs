@@ -12,7 +12,7 @@ use parking_lot::RwLock;
 use tracing::Span;
 
 use alfred_proto::{
-    Credential, ModelDesc, ProviderCaps, ProviderError, ProviderRequest, StreamChunk,
+    ModelDesc, ProviderCaps, ProviderError, ProviderRequest, StreamChunk,
 };
 
 use crate::error::UsageSink;

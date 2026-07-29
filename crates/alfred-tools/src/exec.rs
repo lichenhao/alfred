@@ -7,7 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::json;
 
-use alfred_core::sandbox::{AccessMode, CommandSpec};
+use alfred_core::sandbox::CommandSpec;
 use alfred_core::shell::ShellOpts;
 use alfred_core::tool::Tool;
 use alfred_proto::{
@@ -270,14 +270,16 @@ impl Tool for AgentTool {
             use futures::StreamExt;
             while let Some(result) = stream.next().await {
                 match result {
-                    Ok(alfred_proto::AgentEvent::MessageDelta { text }) => output.push_str(&text),
-                    Ok(alfred_proto::AgentEvent::Done { .. }) => break,
-                    Ok(alfred_proto::AgentEvent::Error { message, .. }) => {
-                        output.push_str(&format!("\n[error: {}]", message));
-                        break;
-                    }
+                    Ok(envelope) => match envelope.payload {
+                        alfred_proto::AgentEvent::MessageDelta { text } => output.push_str(&text),
+                        alfred_proto::AgentEvent::Done { .. } => break,
+                        alfred_proto::AgentEvent::Error { message, .. } => {
+                            output.push_str(&format!("\n[error: {}]", message));
+                            break;
+                        }
+                        _ => {}
+                    },
                     Err(_) => break,
-                    _ => {}
                 }
             }
 
@@ -490,7 +492,6 @@ impl Tool for TaskTool {
     fn is_read_only(&self) -> bool { false }
     fn perception_category(&self) -> PerceptionCategory { PerceptionCategory::Extension }
 }
-
 /// Skill 调用工具
 pub struct SkillTool {
     def: ToolDefinition,
@@ -553,11 +554,43 @@ impl Tool for SkillTool {
 
         let output = match skill_content {
             Some(content) => {
-                // 返回 skill 定义内容（LLM 会根据指令执行）
-                format!("skill '{}' loaded ({} bytes):\n\n{}", skill, content.len(), content)
+                // 解析 frontmatter（YAML 元数据）
+                let (frontmatter, body) = parse_skill_frontmatter(&content);
+
+                let version = frontmatter.get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("1.0");
+                let description = frontmatter.get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let commands = frontmatter.get("commands")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.len())
+                    .unwrap_or(0);
+
+                // 检查是否有关联脚本（frontmatter 中声明的 commands）
+                let has_scripts = commands > 0;
+
+                let header = format!(
+                    "# Skill: {} (v{})\n{}\n",
+                    skill,
+                    version,
+                    if description.is_empty() { String::new() } else { format!("{}\n", description) }
+                );
+
+                let script_info = if has_scripts {
+                    format!("\n--- {} command(s) defined in frontmatter ---\n", commands)
+                } else {
+                    String::new()
+                };
+
+                if !args.is_empty() {
+                    format!("{}{}\n--- Args: {} ---\n\n{}", header, script_info, args, body)
+                } else {
+                    format!("{}{}\n\n{}", header, script_info, body)
+                }
             }
             None => {
-                // skill 不存在——返回提示
                 format!("skill '{}' not found. Searched in: {}\nargs: {}", skill,
                     skill_paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "),
                     args)
@@ -583,4 +616,39 @@ impl Tool for SkillTool {
 
     fn is_read_only(&self) -> bool { false }
     fn perception_category(&self) -> PerceptionCategory { PerceptionCategory::Extension }
+}
+
+/// 解析 SKILL.md frontmatter（`---` 分隔的 YAML 头部）
+fn parse_skill_frontmatter(content: &str) -> (serde_json::Value, String) {
+    if !content.starts_with("---\n") && !content.starts_with("---\r\n") {
+        return (serde_json::Value::Object(serde_json::Map::new()), content.to_string());
+    }
+    let rest = &content[4..];
+    let end = rest.find("\n---").or_else(|| rest.find("\r\n---"));
+    if let Some(end_idx) = end {
+        let yaml_str = &rest[..end_idx];
+        let body_start = end_idx + 4;
+        let body = if body_start < rest.len() {
+            rest[body_start..].trim_start_matches('\n').trim_start_matches('\r').to_string()
+        } else { String::new() };
+        let mut map = serde_json::Map::new();
+        for line in yaml_str.lines() {
+            if let Some((key, value)) = line.split_once(':') {
+                let key = key.trim();
+                let value = value.trim();
+                if !key.is_empty() {
+                    if value.starts_with('[') {
+                        if let Ok(arr) = serde_json::from_str::<serde_json::Value>(value) {
+                            map.insert(key.to_string(), arr);
+                            continue;
+                        }
+                    }
+                    map.insert(key.to_string(), serde_json::Value::String(value.to_string()));
+                }
+            }
+        }
+        (serde_json::Value::Object(map), body)
+    } else {
+        (serde_json::Value::Object(serde_json::Map::new()), content.to_string())
+    }
 }

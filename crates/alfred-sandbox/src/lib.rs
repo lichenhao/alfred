@@ -54,6 +54,22 @@ pub struct SandboxConfig {
     pub platform_profile_override: Option<SandboxProfile>,
 }
 
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            workdir: PathBuf::from("."),
+            allowed_read_globs: vec![],
+            allowed_write_globs: vec![],
+            denied_paths: vec![],
+            dangerous_patterns: DangerousPatternSet::new(),
+            allowed_domains: vec![],
+            denied_domains: vec![],
+            network_enabled: false,
+            platform_profile_override: None,
+        }
+    }
+}
+
 impl DefaultSandboxEngine {
     /// 构造新引擎，使用给定配置。
     pub fn new(config: SandboxConfig) -> Self {

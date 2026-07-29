@@ -388,6 +388,7 @@ async fn integration_session_restart_memory_persistence() {
             source_session: alfred_proto::SessionId::new(),
             confidence: 0.95,
             created_at: chrono::Utc::now(),
+            level: alfred_proto::MemoryLevel::Session,
         };
         eng.store_auto(entry).await.unwrap();
     } // eng drop → 连接关闭
@@ -398,6 +399,7 @@ async fn integration_session_restart_memory_persistence() {
         min_score: 0.0,
         decay_factor: 1.0,
         max_results: 10,
+        max_level: None,
     };
     let results = eng2.recall_auto("WAL crash safety", &scope).await.unwrap();
     assert!(!results.is_empty(), "memory should survive restart");

@@ -16,7 +16,7 @@ use alfred_core::{
     PromptCtx, PromptRegistry, SandboxEngine, TraceEvent, register_default_sections,
 };
 use alfred_proto::{
-    MemoryEntry, MemoryId, MemoryKind, PlanStep, ProposedPlan, RecallScope, SessionId, TaskStatus,
+    MemoryEntry, MemoryId, MemoryKind, MemoryLevel, PlanStep, ProposedPlan, RecallScope, SessionId, TaskStatus,
 };
 
 mod harness_common;
@@ -225,6 +225,7 @@ async fn eval_memory_persistence_crash_recovery() {
             source_session: SessionId::new(),
             confidence: 0.95,
             created_at: chrono::Utc::now(),
+            level: MemoryLevel::Session,
         };
         eng.store_auto(entry).await.unwrap();
     } // eng drop → 连接关闭（模拟崩溃）
@@ -236,6 +237,7 @@ async fn eval_memory_persistence_crash_recovery() {
             min_score: 0.0,
             decay_factor: 1.0,
             max_results: 10,
+            max_level: None,
         };
         let results = eng.recall_auto("critical decision recovery", &scope).await.unwrap();
         assert!(!results.is_empty(), "data should survive connection close (WAL)");

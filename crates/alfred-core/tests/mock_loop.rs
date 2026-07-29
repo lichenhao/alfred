@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::stream::Stream;
 use futures::StreamExt;
 use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -24,8 +23,7 @@ use alfred_proto::{
     AgentEvent, ComplexityAssessor, ComplexityRouting,
     ModelCaps, ModelDesc, ModelTier, Pricing, RouterConfig, SessionConfig,
     SessionId, SessionError, SandboxError, StreamChunk, StopReason, SubagentModelPolicy, ThinkingFormat,
-    ThinkingLevel, ThinkingLevelMap, ThinkingSpec, Usage, Message, ProviderError,
-    PermissionRule as ProtoPermissionRule, CancelReason, ContentBlock, Role,
+    ThinkingLevel, ThinkingLevelMap, ThinkingSpec, Usage, Message, ProviderError, CancelReason, ContentBlock,
 };
 
 /// Mock Provider — 返回固定文本流
@@ -249,7 +247,7 @@ async fn test_single_turn_text_only_loop() {
         messages: RwLock::new(vec![]),
     });
 
-    let caps = Capabilities::minimal(
+    let caps = Capabilities::builder(
         Arc::new(MockFileSystem),
         Arc::new(MockShell),
         Arc::new(MockExecutionEnv {
@@ -258,7 +256,13 @@ async fn test_single_turn_text_only_loop() {
         session_handle,
         Arc::new(MockPermissionEngine),
         Arc::new(MockSandboxEngine),
+        Arc::new(alfred_memory::InMemoryMemoryEngine::new()) as Arc<dyn alfred_core::MemoryEngine>,
+        Arc::new(alfred_core::NoopPerceptionEngine),
+        Arc::new(alfred_core::NoopVerificationEngine),
+        Arc::new(alfred_core::EmptyMcpRegistry),
+        Arc::new(alfred_memory::SimpleCompactor::default()) as Arc<dyn alfred_core::Compactor>,
         Arc::new(MockConfigSource),
+        Arc::new(alfred_core::NullEventSink::new()),
     );
 
     // ModelRouter（空 catalog）
@@ -355,9 +359,9 @@ async fn test_single_turn_text_only_loop() {
     let mut events = vec![];
     while let Some(result) = stream.next().await {
         match result {
-            Ok(event) => {
-                let is_done = matches!(event, AgentEvent::Done { .. });
-                events.push(event);
+            Ok(envelope) => {
+                let is_done = matches!(envelope.payload, AgentEvent::Done { .. });
+                events.push(envelope.payload);
                 if is_done {
                     break;
                 }
@@ -394,7 +398,7 @@ fn build_test_env(provider_text: &str) -> (Arc<RwLock<Session>>, Arc<dyn Provide
         messages: RwLock::new(vec![]),
     });
 
-    let caps = Capabilities::minimal(
+    let caps = Capabilities::builder(
         Arc::new(MockFileSystem),
         Arc::new(MockShell),
         Arc::new(MockExecutionEnv {
@@ -403,7 +407,13 @@ fn build_test_env(provider_text: &str) -> (Arc<RwLock<Session>>, Arc<dyn Provide
         session_handle,
         Arc::new(MockPermissionEngine),
         Arc::new(MockSandboxEngine),
+        Arc::new(alfred_memory::InMemoryMemoryEngine::new()) as Arc<dyn alfred_core::MemoryEngine>,
+        Arc::new(alfred_core::NoopPerceptionEngine),
+        Arc::new(alfred_core::NoopVerificationEngine),
+        Arc::new(alfred_core::EmptyMcpRegistry),
+        Arc::new(alfred_memory::SimpleCompactor::default()) as Arc<dyn alfred_core::Compactor>,
         Arc::new(MockConfigSource),
+        Arc::new(alfred_core::NullEventSink::new()),
     );
 
     let catalog = Arc::new(ModelCatalog::new());
@@ -480,9 +490,9 @@ async fn collect_events(stream: &mut alfred_core::AgentStream) -> Vec<AgentEvent
     let mut events = vec![];
     while let Some(result) = stream.next().await {
         match result {
-            Ok(event) => {
-                let is_done = matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. });
-                events.push(event);
+            Ok(envelope) => {
+                let is_done = matches!(envelope.payload, AgentEvent::Done { .. } | AgentEvent::Error { .. });
+                events.push(envelope.payload);
                 if is_done { break; }
             }
             Err(_) => break,
@@ -589,7 +599,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use alfred_core::Tool;
 use alfred_proto::{
     CacheScope, PerceptionCategory, ToolInput,
-    ToolDefinition, ToolError, ToolMetadata, ToolResult,
+    ToolDefinition, ToolError, ToolResult,
     ToolUpdate,
 };
 

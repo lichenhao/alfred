@@ -414,14 +414,14 @@ async fn slash_command_parse_and_execute() {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// 场景 18：MCP 注册表 — NoopMcpRegistry + server 配置
+// 场景 18：MCP 注册表 — EmptyMcpRegistry + server 配置
 // ═══════════════════════════════════════════════════════════════
 
 #[tokio::test]
 async fn mcp_registry_noop_and_config() {
-    use alfred_core::{McpRegistry, McpServerConfig, McpTransport, NoopMcpRegistry};
+    use alfred_core::{McpRegistry, McpServerConfig, McpTransport, EmptyMcpRegistry};
 
-    let registry = NoopMcpRegistry;
+    let registry = EmptyMcpRegistry;
 
     // Noop 行为
     let servers = registry.list_servers().await;
@@ -441,11 +441,11 @@ async fn mcp_registry_noop_and_config() {
     let servers = registry.list_servers().await;
     assert!(servers.is_empty());
 
-    // list_tools 返回空（Noop 不报错，返回空列表）
-    let tools = registry.list_tools("test-server").await.unwrap();
-    assert!(tools.is_empty());
+    // list_tools 返回 Err（EmptyMcpRegistry 诚实返回 ServerNotFound）
+    let result = registry.list_tools("test-server").await;
+    assert!(result.is_err(), "EmptyMcpRegistry should return Err for list_tools");
 
-    println!("[mcp_registry] noop behavior verified");
+    println!("[mcp_registry] empty behavior verified");
 }
 
 // ═══════════════════════════════════════════════════════════════

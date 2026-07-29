@@ -17,6 +17,7 @@ members = [
     "crates/alfred-cli",
     "crates/alfred-sdk",
     "tests",
+    "benches/eval",
 ]
 exclude = ["spikes"]
 
@@ -24,6 +25,32 @@ exclude = ["spikes"]
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
+
+[workspace.lints.rust]
+# 禁止 unsafe 代码——所有 crate 生效，编译期强制
+unsafe_code = "forbid"
+# 禁止未使用代码
+dead_code = "warn"
+unused_imports = "warn"
+unused_variables = "warn"
+unused_mut = "warn"
+unused_assignments = "warn"
+
+[workspace.lints.clippy]
+# 禁止用 allow 绕过 lint
+# 禁止常见反模式
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+# 强制正确错误处理
+result_large_err = "warn"
+# 禁止不必要的安全绕过
+allow_attributes = "warn"
 
 [workspace.dependencies]
 # 共享依赖版本锁定

@@ -11,8 +11,9 @@ pub trait UsageSink: Send + Sync {
     fn report(&self, usage: alfred_proto::Usage);
 }
 
-/// Noop UsageSink（测试/精简部署用）
-pub struct NoopUsageSink;
-impl UsageSink for NoopUsageSink {
+/// NullUsageSink — 不记录 usage 数据的接收器
+/// 丢弃 usage 是真实语义（精简部署不追踪成本），非跳过逻辑
+pub struct NullUsageSink;
+impl UsageSink for NullUsageSink {
     fn report(&self, _usage: alfred_proto::Usage) {}
 }

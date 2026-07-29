@@ -4,14 +4,6 @@
 
 use alfred_tools::*;
 use alfred_core::tool::Tool;
-use alfred_proto::{ToolInput, ContentBlock};
-
-fn make_input(tool_use_id: &str, json: serde_json::Value) -> ToolInput {
-    ToolInput {
-        tool_use_id: tool_use_id.to_string(),
-        input: json,
-    }
-}
 
 #[test]
 fn test_read_tool_def() {

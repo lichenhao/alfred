@@ -7,7 +7,7 @@ pub mod session_store;
 pub mod net;
 pub mod trace;
 
-pub use anthropic::AnthropicProvider;
+pub use anthropic::{AnthropicProvider, AuthMode};
 pub use session_store::SqliteSessionStore;
 pub use trace::SqliteEventLog;
 pub use net::{

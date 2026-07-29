@@ -69,7 +69,7 @@ async fn edge_tool_permission_denied() {
     use async_trait::async_trait;
     use alfred_core::{
         AccessMode, Capabilities, CommandSpec, ConfigSource, ExecutionEnv, FileSystem,
-        FileMetadata, FsError, InjectionChannels, LoopOptions, MemoryEngine, NoopEventSink,
+        FileMetadata, FsError, InjectionChannels, LoopOptions, MemoryEngine, NullEventSink,
         PermissionEngine, Platform, PromptConfig, PromptCtx, PromptRegistry,
         SandboxEngine, SandboxProfile, Session, SessionHandle, SessionMode, Shell,
         ShellError, ShellKind, ShellOpts, ShellOutput, ToolRegistry,
@@ -130,12 +130,13 @@ async fn edge_tool_permission_denied() {
         memory: Arc::new(alfred_memory::InMemoryMemoryEngine::new()),
         perception: Arc::new(alfred_perception::FileBasedPerceptionEngine::new(&workdir)),
         verification: Arc::new(alfred_verification::DefaultVerificationEngine::new()),
-        mcp: Arc::new(alfred_core::NoopMcpRegistry),
+        mcp: Arc::new(alfred_core::EmptyMcpRegistry),
         hooks: Arc::new(alfred_core::HookRegistry::new()),
-        compactor: Arc::new(alfred_core::capability::NoopCompactor),
+        compactor: Arc::new(alfred_memory::SimpleCompactor::default()) as Arc<dyn alfred_core::Compactor>,
         config,
         cancel: CancellationToken::new(),
-        event_sink: Arc::new(NoopEventSink::new()),
+        event_sink: Arc::new(NullEventSink::new()),
+            ui_sink: Arc::new(alfred_core::NoopUiSink),
     };
 
     let session = Arc::new(parking_lot::RwLock::new(Session {
@@ -288,9 +289,9 @@ async fn run_agent_loop_with_opts(
     use futures::StreamExt;
     while let Some(result) = stream.next().await {
         match result {
-            Ok(event) => {
-                let is_done = matches!(event, AgentEvent::Done { .. });
-                events.push(event);
+            Ok(envelope) => {
+                let is_done = matches!(envelope.payload, AgentEvent::Done { .. });
+                events.push(envelope.payload);
                 if is_done { break; }
             }
             Err(_) => break,

@@ -9,13 +9,12 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
 
-use alfred_core::{EventSink, EventSource, SpanContext, TraceEvent};
+use alfred_core::{EventSink, SpanContext, TraceEvent};
 
 /// SQLite 事件 log（WAL 模式）
 pub struct SqliteEventLog {
     conn: Arc<Mutex<Connection>>,
     trace_id: String,
-    seq: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl SqliteEventLog {
@@ -56,7 +55,6 @@ impl SqliteEventLog {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             trace_id,
-            seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
@@ -93,7 +91,6 @@ impl SqliteEventLog {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             trace_id,
-            seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 

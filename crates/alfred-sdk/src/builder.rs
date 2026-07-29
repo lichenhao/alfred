@@ -13,26 +13,19 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use parking_lot::RwLock;
-use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use alfred_core::{
-    AgentLoop, Capabilities, ConfigSource, FileSystem, Shell, ExecutionEnv,
+    Capabilities, ConfigSource, FileSystem, Shell, ExecutionEnv,
     PermissionEngine, SandboxEngine, MemoryEngine, PerceptionEngine,
-    VerificationEngine, McpRegistry, HookRegistry, Compactor, ToolRegistry,
-    ModelCatalog, PromptRegistry, SessionStore, SessionHandle,
+    VerificationEngine, McpRegistry, ToolRegistry,
+    ModelCatalog, PromptRegistry,
 };
-use alfred_core::{
-    NoopMcpRegistry, NoopMemoryEngine, NoopPerceptionEngine, NoopVerificationEngine,
-};
-use alfred_core::capability::NoopCompactor;
-use alfred_core::hook::HookRegistry as HookReg;
-use alfred_core::fs::FsError;
-use alfred_core::shell::ShellError;
-use alfred_core::sandbox::SandboxProfile;
+use alfred_core::EmptyMcpRegistry;
+/// Re-export SimpleCompactor from alfred-memory for convenience
+pub use alfred_memory::SimpleCompactor;
+use alfred_core::trace::NullEventSink;
 
-use alfred_proto::{SessionId, SessionMeta, SessionModeSnapshot};
 
 /// Alfred SDK 配置
 #[derive(Debug, Clone)]
@@ -85,7 +78,6 @@ impl Alfred {
 pub struct AlfredBuilder {
     config: AlfredConfig,
     provider: Option<Arc<dyn alfred_core::Provider>>,
-    session_store: Option<Arc<dyn SessionStore>>,
     fs: Option<Arc<dyn FileSystem>>,
     shell: Option<Arc<dyn Shell>>,
     exec_env: Option<Arc<dyn ExecutionEnv>>,
@@ -106,7 +98,6 @@ impl AlfredBuilder {
         Self {
             config: AlfredConfig::default(),
             provider: None,
-            session_store: None,
             fs: None,
             shell: None,
             exec_env: None,
@@ -266,44 +257,32 @@ impl AlfredBuilder {
         let sandbox = self.sandbox.ok_or(AlfredBuildError::MissingCapability("sandbox"))?;
         let session = self.session.ok_or(AlfredBuildError::MissingCapability("session"))?;
 
-        // 可选能力用 Noop 填充
-        let memory = self.memory.unwrap_or_else(|| Arc::new(NoopMemoryEngine));
-        let perception = self.perception.unwrap_or_else(|| Arc::new(NoopPerceptionEngine));
-        let verification = self.verification.unwrap_or_else(|| Arc::new(NoopVerificationEngine));
-        let mcp = self.mcp.unwrap_or_else(|| Arc::new(NoopMcpRegistry));
+        // 可选能力——memory/mcp 用合理默认填充，perception/verification 必须显式注入
+        let memory = self.memory.unwrap_or_else(|| Arc::new(alfred_memory::InMemoryMemoryEngine::new()) as Arc<dyn MemoryEngine>);
+        let perception = self.perception.ok_or(AlfredBuildError::MissingCapability("perception"))?;
+        let verification = self.verification.ok_or(AlfredBuildError::MissingCapability("verification"))?;
+        let mcp = self.mcp.unwrap_or_else(|| Arc::new(EmptyMcpRegistry));
 
         let config_source = Arc::new(StaticConfigSource {
             model: self.config.model.clone(),
             max_iterations: self.config.max_iterations,
         });
 
-        let caps = Capabilities::minimal(
+        let caps = Capabilities::builder(
             fs,
             shell,
             exec_env,
             session,
             permission,
             sandbox,
-            config_source,
-        );
-        // 用完整构造覆盖可选能力
-        let caps = Capabilities {
-            fs: caps.fs,
-            shell: caps.shell,
-            exec_env: caps.exec_env,
-            session: caps.session,
-            permission: caps.permission,
-            sandbox: caps.sandbox,
             memory,
             perception,
             verification,
             mcp,
-            hooks: Arc::new(HookReg::new()),
-            compactor: Arc::new(NoopCompactor),
-            config: caps.config,
-            cancel: CancellationToken::new(),
-            event_sink: caps.event_sink,
-        };
+            Arc::new(SimpleCompactor::default()),
+            config_source,
+            Arc::new(NullEventSink::new()),
+        );
 
         let tools = self.tools.unwrap_or_else(|| Arc::new(ToolRegistry::new()));
         let catalog = self.catalog.unwrap_or_else(|| Arc::new(ModelCatalog::new()));
@@ -367,7 +346,7 @@ mod tests {
         sandbox::{AccessMode, CommandSpec, SandboxProfile},
         exec_env::Platform,
     };
-    use alfred_core::session::{Session, SessionFilter};
+    
     use alfred_proto::{SessionId, SessionMode, Message};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
@@ -518,6 +497,19 @@ mod tests {
     }
 
     #[test]
+    fn test_build_missing_perception() {
+        let result = AlfredBuilder::new()
+            .with_filesystem(Arc::new(MockFs))
+            .with_shell(Arc::new(MockShell))
+            .with_exec_env(Arc::new(MockExecEnv))
+            .with_session(Arc::new(mock_session()))
+            .with_permission(Arc::new(MockPermission))
+            .with_sandbox(Arc::new(MockSandbox))
+            .build();
+        assert!(matches!(result, Err(AlfredBuildError::MissingCapability("perception"))));
+    }
+
+    #[test]
     fn test_build_success() {
         let alfred = AlfredBuilder::new()
             .with_filesystem(Arc::new(MockFs))
@@ -526,6 +518,8 @@ mod tests {
             .with_session(Arc::new(mock_session()))
             .with_permission(Arc::new(MockPermission))
             .with_sandbox(Arc::new(MockSandbox))
+            .with_perception(Arc::new(alfred_perception::FileBasedPerceptionEngine::new(".")))
+            .with_verification(Arc::new(alfred_verification::DefaultVerificationEngine::new()))
             .with_default_tools()
             .build()
             .unwrap();
@@ -546,6 +540,8 @@ mod tests {
             .with_session(Arc::new(mock_session()))
             .with_permission(Arc::new(MockPermission))
             .with_sandbox(Arc::new(MockSandbox))
+            .with_perception(Arc::new(alfred_perception::FileBasedPerceptionEngine::new(".")))
+            .with_verification(Arc::new(alfred_verification::DefaultVerificationEngine::new()))
             .build()
             .unwrap();
 
@@ -561,6 +557,8 @@ mod tests {
             .with_session(Arc::new(mock_session()))
             .with_permission(Arc::new(MockPermission))
             .with_sandbox(Arc::new(MockSandbox))
+            .with_perception(Arc::new(alfred_perception::FileBasedPerceptionEngine::new(".")))
+            .with_verification(Arc::new(alfred_verification::DefaultVerificationEngine::new()))
             .build()
             .unwrap();
 
@@ -577,6 +575,8 @@ mod tests {
             .with_session(Arc::new(mock_session()))
             .with_permission(Arc::new(MockPermission))
             .with_sandbox(Arc::new(MockSandbox))
+            .with_perception(Arc::new(alfred_perception::FileBasedPerceptionEngine::new(".")))
+            .with_verification(Arc::new(alfred_verification::DefaultVerificationEngine::new()))
             .with_default_tools()
             .build()
             .unwrap();

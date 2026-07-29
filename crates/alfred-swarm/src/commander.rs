@@ -7,12 +7,12 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::info;
 
 use alfred_core::Capabilities;
-use alfred_proto::{AcceptanceSpec, SessionId};
+use alfred_proto::SessionId;
 
-use crate::agent::{AgentOutcome, SwarmAgent, AgentRole};
+use crate::agent::SwarmAgent;
 use crate::battlefield::{SharedBattlefield, SwarmEvent};
 use crate::lease::LeaseManager;
 
@@ -106,16 +106,17 @@ impl GoalCommander {
     ) -> Result<GoalResult, SwarmCommandError> {
         info!("goal execution started: {}", spec.goal_id);
 
-        // 1. 分解目标为任务
-        let tasks = self.decompose_goal(&spec);
-
-        // 2. 根据 strategy 分派
+        // 1. 检查是否有 officers（在分解目标前，避免无谓的 LLM 调用）
         let officers = self.officers.read().clone();
         if officers.is_empty() {
             return Err(SwarmCommandError::NoOfficers);
         }
 
-        let mut task_results = match self.strategy {
+        // 2. 分解目标为任务（需要 LLM，当前 todo!()）
+        let tasks = self.decompose_goal(&spec);
+
+        // 3. 根据 strategy 分派
+        let task_results = match self.strategy {
             crate::agent::SwarmStrategy::Hierarchical => {
                 self.dispatch_hierarchical(tasks, &officers, caps, cancel.clone()).await?
             }
@@ -127,7 +128,7 @@ impl GoalCommander {
             }
         };
 
-        // 3. 验收：每个 required criterion 对应的 task 必须成功
+        // 4. 验收：每个 required criterion 对应的 task 必须成功
         let all_required_success = spec.criteria.iter()
             .filter(|c| c.required)
             .all(|c| {
@@ -296,46 +297,9 @@ impl GoalCommander {
     }
 
     /// 分解目标为任务
-    /// 启发式分解：按分号/换行/序号拆分 description，每个子任务对应一条 criteria
-    fn decompose_goal(&self, spec: &GoalSpec) -> Vec<DecomposedTask> {
-        // 尝试按常见分隔符拆分 description
-        let sub_descriptions: Vec<String> = spec.description
-            .split(|c: char| c == ';' || c == '\n' || c == '。')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        if sub_descriptions.len() <= 1 {
-            // 无法拆分：单任务
-            return vec![DecomposedTask {
-                id: format!("task-{}-1", spec.goal_id),
-                description: spec.description.clone(),
-                acceptance: spec.criteria.iter()
-                    .map(|c| alfred_proto::Criterion {
-                        description: c.description.clone(),
-                        check_name: c.check.clone(),
-                        required: c.required,
-                    })
-                    .collect(),
-            }];
-        }
-
-        // 多任务：每个子任务分配对应 criterion（轮询分配）
-        sub_descriptions.iter().enumerate().map(|(i, desc)| {
-            let criterion = spec.criteria.get(i).or_else(|| spec.criteria.first());
-            let acceptance = criterion.iter()
-                .map(|c| alfred_proto::Criterion {
-                    description: c.description.clone(),
-                    check_name: c.check.clone(),
-                    required: c.required,
-                })
-                .collect::<Vec<_>>();
-            DecomposedTask {
-                id: format!("task-{}-{}", spec.goal_id, i + 1),
-                description: desc.clone(),
-                acceptance,
-            }
-        }).collect()
+    /// 需要 LLM 进行真正的目标分解，而非字符串切分
+    fn decompose_goal(&self, _spec: &GoalSpec) -> Vec<DecomposedTask> {
+        todo!("decompose_goal requires LLM-based decomposition via caps.provider");
     }
 
     /// 获取战场
@@ -353,8 +317,6 @@ impl GoalCommander {
 #[derive(Debug, Clone)]
 struct DecomposedTask {
     id: String,
-    description: String,
-    acceptance: Vec<alfred_proto::Criterion>,
 }
 
 /// 指挥官错误
@@ -374,7 +336,8 @@ pub enum SwarmCommandError {
 mod tests {
     use super::*;
     use crate::agent::BaseAgent;
-    use alfred_core::Capabilities;
+    use crate::AgentRole;
+    
 
     #[test]
     fn test_goal_spec_serialization() {
@@ -412,7 +375,8 @@ mod tests {
     }
 
     #[test]
-    fn test_decompose_goal() {
+    #[should_panic(expected = "decompose_goal requires LLM-based decomposition")]
+    fn test_decompose_goal_panics_without_llm() {
         let cmd = GoalCommander::new(SessionId::new(), crate::agent::SwarmStrategy::Hierarchical);
         let spec = GoalSpec {
             goal_id: "g1".to_string(),
@@ -421,44 +385,7 @@ mod tests {
             criteria: vec![],
             constraints: GoalConstraints::default(),
         };
-        let tasks = cmd.decompose_goal(&spec);
-        assert_eq!(tasks.len(), 1);
-        assert!(tasks[0].id.starts_with("task-g1"));
-    }
-
-    #[test]
-    fn test_decompose_goal_multi_task() {
-        let cmd = GoalCommander::new(SessionId::new(), crate::agent::SwarmStrategy::Hierarchical);
-        let spec = GoalSpec {
-            goal_id: "g2".to_string(),
-            description: "task A; task B; task C".to_string(),
-            delivery_standard: "std".to_string(),
-            criteria: vec![GoalCriterion {
-                description: "c1".to_string(),
-                check: "check1".to_string(),
-                required: true,
-            }],
-            constraints: GoalConstraints::default(),
-        };
-        let tasks = cmd.decompose_goal(&spec);
-        assert_eq!(tasks.len(), 3);
-        assert_eq!(tasks[0].id, "task-g2-1");
-        assert_eq!(tasks[1].id, "task-g2-2");
-        assert_eq!(tasks[2].id, "task-g2-3");
-    }
-
-    #[test]
-    fn test_decompose_goal_newline_split() {
-        let cmd = GoalCommander::new(SessionId::new(), crate::agent::SwarmStrategy::Hierarchical);
-        let spec = GoalSpec {
-            goal_id: "g3".to_string(),
-            description: "line1\nline2\nline3".to_string(),
-            delivery_standard: "std".to_string(),
-            criteria: vec![],
-            constraints: GoalConstraints::default(),
-        };
-        let tasks = cmd.decompose_goal(&spec);
-        assert_eq!(tasks.len(), 3);
+        let _ = cmd.decompose_goal(&spec);
     }
 
     #[test]
@@ -563,14 +490,20 @@ mod tests {
             fn get(&self, _k: &str) -> Option<serde_json::Value> { None }
         }
 
-        alfred_core::Capabilities::minimal(
+        alfred_core::Capabilities::builder(
             std::sync::Arc::new(MockFs),
             std::sync::Arc::new(MockShell),
             std::sync::Arc::new(MockExecEnv),
             std::sync::Arc::new(MockSess(alfred_proto::SessionId::new())),
             std::sync::Arc::new(MockPerm),
             std::sync::Arc::new(MockSandbox),
+            std::sync::Arc::new(alfred_memory::InMemoryMemoryEngine::new()) as std::sync::Arc<dyn alfred_core::MemoryEngine>,
+            std::sync::Arc::new(alfred_core::NoopPerceptionEngine),
+            std::sync::Arc::new(alfred_core::NoopVerificationEngine),
+            std::sync::Arc::new(alfred_core::EmptyMcpRegistry),
+            std::sync::Arc::new(alfred_memory::SimpleCompactor::default()) as std::sync::Arc<dyn alfred_core::Compactor>,
             std::sync::Arc::new(MockConfig),
+            std::sync::Arc::new(alfred_core::NullEventSink::new()),
         )
     }
 }

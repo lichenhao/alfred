@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use alfred_core::{
     AccessMode, AgentLoop, Capabilities, CommandSpec, ConfigSource, Conversation, ExecutionEnv,
     FileSystem, FileMetadata, FsError, InjectionChannels, LoopOptions, MemoryEngine,
-    NoopEventSink, PermissionEngine, Platform, PromptRegistry, SandboxEngine, SandboxProfile,
+    NullEventSink, PermissionEngine, Platform, PromptRegistry, SandboxEngine, SandboxProfile,
     Session, SessionHandle, SessionMode, Shell, ShellError, ShellKind, ShellOpts, ShellOutput,
     ToolRegistry, register_default_sections,
 };
@@ -71,10 +71,37 @@ impl FileSystem for RealFs {
             self.root.join(dir)
         };
         let mut result = vec![];
-        if let Ok(entries) = std::fs::read_dir(&full) {
+        if pattern.contains("**") {
+            // 递归 glob：将 **/*.rs 转换为递归遍历 + 后缀匹配
+            let suffix = pattern.rsplit('.').next().unwrap_or("");
+            let ext = if suffix.is_empty() || suffix == "*" { None } else { Some(format!(".{}", suffix)) };
+            fn walk(dir: &Path, ext: &Option<String>, result: &mut Vec<PathBuf>) {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_dir() {
+                            walk(&path, ext, result);
+                        } else if let Some(ext) = ext {
+                            if path.extension().map(|e| format!(".{}", e.to_string_lossy())).as_deref() == Some(ext.as_str()) {
+                                result.push(path);
+                            }
+                        } else {
+                            result.push(path);
+                        }
+                    }
+                }
+            }
+            walk(&full, &ext, &mut result);
+        } else if let Ok(entries) = std::fs::read_dir(&full) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if pattern == "*" || name.contains(pattern) {
+                if pattern == "*" || pattern == "**/*" {
+                    result.push(entry.path());
+                } else if let Some(ext) = pattern.strip_prefix("*.") {
+                    if name.ends_with(&format!(".{}", ext)) {
+                        result.push(entry.path());
+                    }
+                } else if name.contains(pattern) {
                     result.push(entry.path());
                 }
             }
@@ -446,7 +473,7 @@ impl IntegrationBuilder {
         let event_sink: Arc<dyn alfred_core::EventSink> = event_log
             .clone()
             .map(|l| l as Arc<dyn alfred_core::EventSink>)
-            .unwrap_or_else(|| Arc::new(NoopEventSink::new()));
+            .unwrap_or_else(|| Arc::new(NullEventSink::new()));
 
         // Tools
         let tools = ToolRegistry::new();
@@ -471,12 +498,13 @@ impl IntegrationBuilder {
             memory: memory.clone(),
             perception,
             verification: Arc::new(alfred_verification::DefaultVerificationEngine::new()),
-            mcp: Arc::new(alfred_core::NoopMcpRegistry),
+            mcp: Arc::new(alfred_core::EmptyMcpRegistry),
             hooks: Arc::new(alfred_core::HookRegistry::new()),
-            compactor: Arc::new(alfred_core::capability::NoopCompactor),
+            compactor: Arc::new(alfred_memory::SimpleCompactor::default()) as Arc<dyn alfred_core::Compactor>,
             config,
             cancel: CancellationToken::new(),
             event_sink,
+            ui_sink: Arc::new(alfred_core::NoopUiSink),
         };
 
         // Session
@@ -627,9 +655,9 @@ pub async fn run_agent_loop(
     use futures::StreamExt;
     while let Some(result) = stream.next().await {
         match result {
-            Ok(event) => {
-                let is_done = matches!(event, AgentEvent::Done { .. });
-                events.push(event);
+            Ok(envelope) => {
+                let is_done = matches!(envelope.payload, AgentEvent::Done { .. });
+                events.push(envelope.payload);
                 if is_done {
                     break;
                 }

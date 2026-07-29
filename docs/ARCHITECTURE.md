@@ -1721,6 +1721,21 @@ Idle → EnterPlanMode → Planning（每轮注入 PLAN_MODE_INSTRUCTIONS）
 
 **通道 C · 图记忆（KG）**：实体-关系图，`kg_scoped_recall`（BM25 + 相关性门：绝对地板 + 相对衰减）。存储：sqlite + hnswlib。
 
+### 10.1b 记忆层级（MemoryLevel）
+
+每条 `MemoryEntry` 标注层级，控制可见范围和共享程度：
+
+| 层级 | 字段值 | 存储位置 | 用途 |
+|---|---|---|---|
+| Session | `session` | 内存 / session 临时目录 | 临时上下文，会话结束即丢弃 |
+| Project | `project` | `.alfred/memory/` (git 跟踪) | 项目级共享知识（架构决策、API 约定） |
+| **ProjectGroup** | `project_group` | `~/.alfred/memory/groups/<group>/` | **跨项目共享**：同一人的多个关联项目共享编码习惯、风格偏好、通用 pitfall |
+| User | `user` | `~/.alfred/memory/` | 用户全局偏好（跨所有项目） |
+
+**ProjectGroup 配置**：在 `.alfred/config.toml` 中声明 `memory.project_group = "rust-async"`，同一 group 的项目共享 `project_group` 层级记忆。未声明则不参与跨项目共享。
+
+**召回过滤**：`RecallScope.max_level` 控制召回上限。例如 `max_level = Some(Project)` 只召回 Session + Project 层级，不拉取 ProjectGroup/User 级别（减少噪音）。
+
 ### 10.2 自动蒸馏
 
 **MemoryExtractor**（每轮 on_stop hook）：

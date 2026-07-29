@@ -13,9 +13,7 @@
 
 use alfred_proto::CacheScope;
 
-use crate::capability::Capabilities;
 use crate::prompt::{PromptCtx, PromptSection};
-use crate::session::Session;
 
 // ── 静态 section（编译期嵌入，cache_scope = Global）──
 

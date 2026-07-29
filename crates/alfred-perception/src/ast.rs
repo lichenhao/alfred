@@ -48,7 +48,7 @@ fn convert_node(node: &TsNode, source: &str, path: &Path) -> AstNode {
     let end_line = (node.end_position().row + 1) as u32;
 
     let mut children = Vec::new();
-    let mut cursor = node.walk();
+    let cursor = node.walk();
     // 遍历命名子节点（跳过匿名/token 节点）
     for i in 0..cursor.node().named_child_count() {
         if let Some(child) = cursor.node().named_child(i) {

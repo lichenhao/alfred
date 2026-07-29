@@ -11,6 +11,13 @@ use crate::verification::{Evidence, VerificationResult};
 /// Agent 事件流统一类型（payload）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AgentEvent {
+    LoopStarted,
+    LoopEnded,
+    TurnStart { turn_index: u32 },
+    TurnEnd { turn_index: u32 },
+    UserMessageReceived { text: String },
+    ToolCallStart { tool_name: String, tool_use_id: String },
+    ToolCallEnd { tool_use_id: String, success: bool },
     MessageStart { role: crate::message::Role },
     MessageDelta { text: String },
     MessageStop,
@@ -87,6 +94,13 @@ impl AgentEvent {
     /// 返回 variant 类型名
     pub fn type_name(&self) -> &'static str {
         match self {
+            AgentEvent::LoopStarted => "LoopStarted",
+            AgentEvent::LoopEnded => "LoopEnded",
+            AgentEvent::TurnStart { .. } => "TurnStart",
+            AgentEvent::TurnEnd { .. } => "TurnEnd",
+            AgentEvent::UserMessageReceived { .. } => "UserMessageReceived",
+            AgentEvent::ToolCallStart { .. } => "ToolCallStart",
+            AgentEvent::ToolCallEnd { .. } => "ToolCallEnd",
             AgentEvent::MessageStart { .. } => "MessageStart",
             AgentEvent::MessageDelta { .. } => "MessageDelta",
             AgentEvent::MessageStop => "MessageStop",

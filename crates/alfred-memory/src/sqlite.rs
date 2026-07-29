@@ -1,12 +1,12 @@
 //! SqliteMemoryEngine — SQLite WAL 模式持久化记忆引擎
 //!
 //! 三通道持久化：
-//! - 通道 B（auto_mem）：SQLite FTS5 全文检索
-//! - 通道 C（KG）：SQLite entities + relations 表
+//! - 通道 B（auto_mem）：SQLite 表 + Rust 端 token-overlap 评分（FTS5 后续升级）
+//! - 通道 C（KG）：SQLite entities + relations 表 + Rust 端 token-overlap + decay 评分
 //! - 任务 DAG：SQLite dags + tasks 表
 //!
-//! 借鉴 metacodes 的 SQLite 持久化模式（§2 bincode + suspend.json），
-//! alfred 用 SQLite FTS5 替代 hnswlib（首版，hnswlib 后续）。
+//! 借鉴 metacodes 的 SQLite 持久化模式（§2 bincode + suspend.json）。
+//! 首版用 Rust 端评分替代 FTS5/hnswlib，后续升级为 FTS5 全文检索 + hnswlib 向量。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -14,7 +14,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
-use tracing::debug;
 
 use alfred_core::{DocSection, MemoryEngine, ProjectMemory};
 use alfred_proto::{
@@ -63,10 +62,12 @@ impl SqliteMemoryEngine {
                  content TEXT NOT NULL,
                  source_session TEXT NOT NULL,
                  confidence REAL NOT NULL,
-                 created_at TEXT NOT NULL
+                 created_at TEXT NOT NULL,
+                 level TEXT NOT NULL DEFAULT 'session'
              );
              CREATE INDEX IF NOT EXISTS idx_auto_mem_kind ON auto_mem(kind);
              CREATE INDEX IF NOT EXISTS idx_auto_mem_session ON auto_mem(source_session);
+             CREATE INDEX IF NOT EXISTS idx_auto_mem_level ON auto_mem(level);
 
              -- 通道 C：KG 实体
              CREATE TABLE IF NOT EXISTS kg_entities (
@@ -130,6 +131,25 @@ impl SqliteMemoryEngine {
             "api_usage" => MemoryKind::ApiUsage,
             "note" => MemoryKind::Note,
             _ => MemoryKind::Note,
+        }
+    }
+
+    fn level_to_str(l: &alfred_proto::MemoryLevel) -> &'static str {
+        match l {
+            alfred_proto::MemoryLevel::Session => "session",
+            alfred_proto::MemoryLevel::Project => "project",
+            alfred_proto::MemoryLevel::ProjectGroup => "project_group",
+            alfred_proto::MemoryLevel::User => "user",
+        }
+    }
+
+    fn str_to_level(s: &str) -> alfred_proto::MemoryLevel {
+        match s {
+            "session" => alfred_proto::MemoryLevel::Session,
+            "project" => alfred_proto::MemoryLevel::Project,
+            "project_group" => alfred_proto::MemoryLevel::ProjectGroup,
+            "user" => alfred_proto::MemoryLevel::User,
+            _ => alfred_proto::MemoryLevel::Session,
         }
     }
 
@@ -214,26 +234,41 @@ impl Default for SqliteMemoryEngine {
 #[async_trait]
 impl MemoryEngine for SqliteMemoryEngine {
     async fn load_project_memory(&self, cwd: &Path) -> Result<ProjectMemory, MemoryError> {
-        let candidates = [
-            cwd.join("CLAUDE.md"),
-            cwd.join(".alfred").join("memory").join("PROJECT.md"),
-        ];
-        for path in &candidates {
-            if path.is_file() {
-                let body = std::fs::read_to_string(path).map_err(|e| {
-                    MemoryError::StoreFailure(format!("read {}: {e}", path.display()))
-                })?;
-                let sections = parse_markdown_sections(&body, &path.to_string_lossy());
-                return Ok(ProjectMemory {
-                    sections,
-                    source_path: path.clone(),
-                });
+        // 层级加载：从 cwd 向上递归到 root，收集所有 CLAUDE.md + .alfred/memory/PROJECT.md
+        let mut sections = Vec::new();
+        let mut source_path = std::path::PathBuf::new();
+
+        let mut claude_paths = Vec::new();
+        let mut current = Some(cwd);
+        while let Some(dir) = current {
+            let candidate = dir.join("CLAUDE.md");
+            if candidate.is_file() {
+                claude_paths.push(candidate);
             }
+            let project_md = dir.join(".alfred").join("memory").join("PROJECT.md");
+            if project_md.is_file() {
+                claude_paths.push(project_md);
+            }
+            current = dir.parent();
         }
-        Ok(ProjectMemory {
-            sections: vec![],
-            source_path: std::path::PathBuf::new(),
-        })
+        claude_paths.reverse();
+
+        for path in &claude_paths {
+            let body = std::fs::read_to_string(path).map_err(|e| {
+                MemoryError::StoreFailure(format!("read {}: {e}", path.display()))
+            })?;
+            let parsed = parse_markdown_sections(&body, &path.to_string_lossy());
+            sections.extend(parsed);
+            source_path = path.clone();
+        }
+
+        if sections.is_empty() {
+            return Ok(ProjectMemory {
+                sections: vec![],
+                source_path: std::path::PathBuf::new(),
+            });
+        }
+        Ok(ProjectMemory { sections, source_path })
     }
 
     async fn recall_auto(
@@ -244,7 +279,7 @@ impl MemoryEngine for SqliteMemoryEngine {
         let tokens = tokenize(query);
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT id, kind, content, source_session, confidence, created_at FROM auto_mem")
+            .prepare("SELECT id, kind, content, source_session, confidence, created_at, level FROM auto_mem")
             .map_err(|e| MemoryError::StoreFailure(e.to_string()))?;
 
         let rows: Vec<MemoryEntry> = stmt
@@ -260,14 +295,23 @@ impl MemoryEngine for SqliteMemoryEngine {
                     source_session: alfred_proto::SessionId(row.get::<_, String>(3)?),
                     confidence: row.get(4)?,
                     created_at,
+                    level: Self::str_to_level(&row.get::<_, String>(6)?),
                 })
             })
             .map_err(|e| MemoryError::StoreFailure(e.to_string()))?
             .filter_map(|r| r.ok())
             .collect();
 
+        let max_level_rank = scope.max_level.map(crate::memory_level_rank);
         let mut scored: Vec<(f32, MemoryEntry)> = rows
             .into_iter()
+            .filter(|e| {
+                if let Some(max_rank) = max_level_rank {
+                    crate::memory_level_rank(e.level) <= max_rank
+                } else {
+                    true
+                }
+            })
             .map(|e| (score_entry_impl(&tokens, &e), e))
             .filter(|(s, _)| *s >= scope.min_score)
             .collect();
@@ -279,7 +323,7 @@ impl MemoryEngine for SqliteMemoryEngine {
     async fn store_auto(&self, entry: MemoryEntry) -> Result<MemoryId, MemoryError> {
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT OR REPLACE INTO auto_mem (id, kind, content, source_session, confidence, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO auto_mem (id, kind, content, source_session, confidence, created_at, level) VALUES (?, ?, ?, ?, ?, ?, ?)",
             params![
                 entry.id.as_str(),
                 Self::kind_to_str(&entry.kind),
@@ -287,6 +331,7 @@ impl MemoryEngine for SqliteMemoryEngine {
                 entry.source_session.0,
                 entry.confidence,
                 entry.created_at.to_rfc3339(),
+                Self::level_to_str(&entry.level),
             ],
         )
         .map_err(|e| MemoryError::StoreFailure(e.to_string()))?;
@@ -714,7 +759,7 @@ impl MemoryEngine for SqliteMemoryEngine {
                 .map_err(|e| MemoryError::StoreFailure(e.to_string()))?;
             let texts_str: String = stmt
                 .query_row(params![dag_id.as_str()], |row| row.get(0))
-                .map_err(|e| MemoryError::NotFound(format!("dag {}", dag_id.as_str())))?;
+                .map_err(|_e| MemoryError::NotFound(format!("dag {}", dag_id.as_str())))?;
             serde_json::from_str(&texts_str).unwrap_or_default()
         };
 
@@ -769,5 +814,68 @@ impl MemoryEngine for SqliteMemoryEngine {
         }
         dot.push_str("}\n");
         Ok(dot)
+    }
+
+    async fn distill(
+        &self,
+        messages: &[alfred_proto::Message],
+        scope: &RecallScope,
+    ) -> Result<Vec<MemoryId>, MemoryError> {
+        use alfred_proto::{ContentBlock, MemoryKind, Role};
+
+        let mut extracted_ids = Vec::new();
+        let session_id = alfred_proto::SessionId::new();
+
+        for msg in messages {
+            if matches!(msg.role, Role::Assistant) {
+                for block in &msg.content {
+                    if let ContentBlock::Text(text) = block {
+                        let lower = text.to_lowercase();
+                        let kind = if lower.contains("error")
+                            || lower.contains("fail")
+                            || lower.contains("错误")
+                            || lower.contains("失败")
+                        {
+                            MemoryKind::Pitfall
+                        } else if lower.contains("decision")
+                            || lower.contains("decide")
+                            || lower.contains("决定")
+                            || lower.contains("选择")
+                        {
+                            MemoryKind::Decision
+                        } else if lower.contains("pattern")
+                            || lower.contains("approach")
+                            || lower.contains("模式")
+                        {
+                            MemoryKind::Pattern
+                        } else {
+                            continue;
+                        };
+
+                        let content = if text.chars().count() > 500 {
+                            text.chars().take(500).collect::<String>()
+                        } else {
+                            text.clone()
+                        };
+
+                        let id = MemoryId::new();
+                        let entry = MemoryEntry {
+                            id: id.clone(),
+                            kind,
+                            content,
+                            source_session: session_id.clone(),
+                            confidence: 0.7,
+                            created_at: chrono::Utc::now(),
+                            level: alfred_proto::MemoryLevel::Session,
+                        };
+                        self.store_auto(entry).await?;
+                        extracted_ids.push(id);
+                    }
+                }
+            }
+        }
+
+        let _ = scope;
+        Ok(extracted_ids)
     }
 }

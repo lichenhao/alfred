@@ -43,12 +43,10 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(Command::Continue { session_id }) => {
             tracing::info!("continuing session: {}", session_id);
-            // TODO: 从 SessionStore 恢复
-            println!("Continue session: {}", session_id);
+            todo!("Continue session: requires SessionStore integration to restore session state");
         }
         Some(Command::Sessions) => {
-            println!("Sessions:");
-            // TODO: 列出 SessionStore 中的 sessions
+            todo!("Sessions: requires SessionStore integration to list persisted sessions");
         }
         Some(Command::Extensions { action }) => {
             use alfred_cli::cli::ExtensionsAction;
@@ -102,7 +100,42 @@ async fn main() -> anyhow::Result<()> {
 async fn run_server(port: u16) -> anyhow::Result<()> {
     tracing::info!("starting server on port {}", port);
 
-    let state = alfred_server::AppState::new_mock();
+    use alfred_server::{AppState, EngineHandle};
+    use std::sync::Arc;
+
+    // 从本地配置构建真实 engine（支持 .alfred/config.local.toml）
+    let workdir = std::env::current_dir()?;
+    let llm_config = alfred_cli::headless::load_llm_config();
+
+    let state = if let Some(cfg) = &llm_config {
+        // 从环境变量或 metacode auth.json 加载 token
+        let token = alfred_cli::headless::load_token(cfg);
+        if token.is_some() {
+            tracing::info!("token loaded for server mode");
+        }
+        let engine = EngineHandle::new_from_llm_config(
+            workdir.clone(),
+            &cfg.base_url,
+            &cfg.model,
+            &cfg.auth_mode,
+            token.as_deref(),
+            cfg.profile_id.as_deref(),
+        );
+        AppState {
+            session_mgr: Arc::new(alfred_server::SessionManager::new()),
+            engine: Arc::new(engine),
+            goal_channels: Arc::new(dashmap::DashMap::new()),
+        }
+    } else {
+        tracing::warn!("no LLM config found, using production engine with default provider");
+        let engine = EngineHandle::new_production(workdir.clone());
+        AppState {
+            session_mgr: Arc::new(alfred_server::SessionManager::new()),
+            engine: Arc::new(engine),
+            goal_channels: Arc::new(dashmap::DashMap::new()),
+        }
+    };
+
     let app = alfred_server::create_router(state);
 
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await?;

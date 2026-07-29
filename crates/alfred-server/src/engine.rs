@@ -9,9 +9,8 @@ use alfred_core::{
     AgentLoop, Capabilities, LoopOptions, ModelRouter, Provider, Session, SessionMode,
     ToolRegistry, UiSink, Conversation,
 };
-use alfred_core::injection::InjectionChannels;
 use alfred_proto::{
-    AgentEvent, Message, Role, ContentBlock, SessionConfig, SessionId, Usage,
+    Message, Role, ContentBlock, SessionConfig, SessionId, Usage,
 };
 
 use crate::session_mgr::{SessionChannel, SessionManager};
@@ -24,6 +23,8 @@ pub struct EngineHandle {
     pub router: Arc<ModelRouter>,
     /// caps 模板——每次 spawn 时 clone_for_spawn
     pub caps_template: Capabilities,
+    /// LoopOptions 模板——每次 spawn 时 clone
+    pub loop_opts: LoopOptions,
 }
 
 impl EngineHandle {
@@ -87,7 +88,7 @@ impl EngineHandle {
         AgentLoop::run(
             sess, self.provider.clone(), self.tools.clone(),
             caps, ui, self.router.clone(),
-            LoopOptions::with_defaults(),
+            self.loop_opts.clone(),
         )
     }
 }
@@ -98,16 +99,17 @@ impl EngineHandle {
         use async_trait::async_trait;
         use alfred_core::{
             Capabilities, ConfigSource, ExecutionEnv, FileSystem, FsError, FileMetadata,
-            PermissionEngine, PermissionError, PermissionRequest, PermissionRule,
-            SandboxEngine, SandboxProfile, SandboxError, SessionHandle, SessionMode,
+            SessionHandle, SessionMode,
             Shell, ShellKind, ShellOpts, ShellOutput, ShellError, SessionError,
-            ModelCatalog, ModelRouter, PromptRegistry, register_default_sections,
+            ModelCatalog, ModelRouter,
+            MemoryEngine,
+            EmptyMcpRegistry, NullEventSink,
         };
         use alfred_proto::{
             ModelDesc, ModelTier, ModelCaps, Pricing, ThinkingSpec,
             ThinkingFormat, ThinkingLevel, ThinkingLevelMap, RouterConfig,
             ComplexityRouting, ComplexityAssessor, SubagentModelPolicy,
-            Message, PermissionDecision,
+            Message,
         };
         use tokio_util::sync::CancellationToken;
 
@@ -151,6 +153,23 @@ impl EngineHandle {
             complexity_routing: ComplexityRouting { enabled: false, assessor: ComplexityAssessor::Heuristic, rules: vec![] },
             subagent_model: SubagentModelPolicy::Inherit,
         }));
+
+        // AgentTool — 注册带依赖的版本（可实际 spawn 子 agent）
+        {
+            use alfred_tools::AgentTool;
+            let prompts = Arc::new({
+                let reg = alfred_core::PromptRegistry::new();
+                alfred_core::register_default_sections(&reg);
+                reg
+            });
+            let agent_tool = AgentTool::new_with_deps(
+                provider.clone(),
+                router.clone(),
+                prompts,
+                tools.clone(),
+            );
+            tools.register("Agent", std::sync::Arc::new(agent_tool));
+        }
 
         // Real caps
         struct RealFs { root: std::path::PathBuf }
@@ -225,37 +244,36 @@ impl EngineHandle {
             }
         }
 
-        struct AllowAllPerm;
-        #[async_trait]
-        impl PermissionEngine for AllowAllPerm {
-            async fn check(&self, _r: &PermissionRequest, _c: &Capabilities) -> Result<PermissionDecision, PermissionError> {
-                Ok(PermissionDecision::Allow)
-            }
-            fn add_rule(&self, _r: PermissionRule) {}
-            fn rules(&self) -> &[PermissionRule] { &[] }
-        }
-
-        struct NoopSandbox;
-        #[async_trait]
-        impl SandboxEngine for NoopSandbox {
-            async fn validate_path(&self, _p: &std::path::Path, _m: alfred_core::AccessMode) -> Result<(), SandboxError> { Ok(()) }
-            async fn validate_command(&self, _c: &alfred_core::CommandSpec) -> Result<(), SandboxError> { Ok(()) }
-            async fn validate_network(&self, _h: &str) -> Result<(), SandboxError> { Ok(()) }
-            fn platform_profile(&self) -> SandboxProfile { SandboxProfile::None }
-        }
-
+        /// In-memory session handle — 真实存储消息，支持多轮对话
         struct ProdSess {
             id: alfred_proto::SessionId,
+            messages: parking_lot::RwLock<Vec<Message>>,
+            mode: parking_lot::RwLock<SessionMode>,
             injection: alfred_core::injection::InjectionChannels,
         }
         #[async_trait]
         impl SessionHandle for ProdSess {
             fn id(&self) -> &alfred_proto::SessionId { &self.id }
-            async fn append_message(&self, _m: Message) -> Result<usize, SessionError> { Ok(0) }
-            async fn active_messages(&self) -> Result<Vec<Message>, SessionError> { Ok(vec![]) }
-            async fn estimate_tokens(&self) -> Result<u32, SessionError> { Ok(0) }
-            fn mode(&self) -> SessionMode { SessionMode::Normal }
-            async fn set_mode(&self, _m: SessionMode) {}
+            async fn append_message(&self, m: Message) -> Result<usize, SessionError> {
+                let mut msgs = self.messages.write();
+                msgs.push(m);
+                Ok(msgs.len())
+            }
+            async fn active_messages(&self) -> Result<Vec<Message>, SessionError> {
+                Ok(self.messages.read().clone())
+            }
+            async fn estimate_tokens(&self) -> Result<u32, SessionError> {
+                let msgs = self.messages.read();
+                let chars: usize = msgs.iter().map(|m| {
+                    m.content.iter().map(|c| match c {
+                        alfred_proto::ContentBlock::Text(t) => t.len(),
+                        _ => 8,
+                    }).sum::<usize>()
+                }).sum();
+                Ok((chars as f64 / 4.0) as u32)
+            }
+            fn mode(&self) -> SessionMode { self.mode.read().clone() }
+            async fn set_mode(&self, m: SessionMode) { *self.mode.write() = m; }
             fn injection(&self) -> &alfred_core::injection::InjectionChannels { &self.injection }
         }
 
@@ -274,12 +292,14 @@ impl EngineHandle {
         let (nt_tx, nt_rx) = tokio::sync::mpsc::channel::<String>(16);
         let _ = (steer_tx, fu_tx, nt_tx);
 
-        let caps = Capabilities::minimal(
+        let caps = Capabilities::builder(
             Arc::new(RealFs { root: workdir.clone() }),
             Arc::new(RealShell { cwd: workdir.clone() }),
-            Arc::new(RealExecEnv { cwd: workdir }),
+            Arc::new(RealExecEnv { cwd: workdir.clone() }),
             Arc::new(ProdSess {
                 id: alfred_proto::SessionId::new(),
+                messages: parking_lot::RwLock::new(vec![]),
+                mode: parking_lot::RwLock::new(SessionMode::Normal),
                 injection: alfred_core::injection::InjectionChannels {
                     steer: steer_rx,
                     interrupt: CancellationToken::new(),
@@ -289,139 +309,81 @@ impl EngineHandle {
                     steer_propagation: alfred_core::injection::SteerPropagation::None,
                 },
             }),
-            Arc::new(AllowAllPerm),
-            Arc::new(NoopSandbox),
+            Arc::new(alfred_permission::DefaultPermissionEngine::new()),
+            Arc::new(alfred_sandbox::DefaultSandboxEngine::new(alfred_sandbox::SandboxConfig::default())),
+            Arc::new(alfred_memory::InMemoryMemoryEngine::new()) as Arc<dyn MemoryEngine>,
+            Arc::new(alfred_perception::FileBasedPerceptionEngine::new(&workdir)),
+            Arc::new(alfred_verification::DefaultVerificationEngine::new()),
+            Arc::new(EmptyMcpRegistry),
+            Arc::new(alfred_memory::SimpleCompactor::default()) as Arc<dyn alfred_core::Compactor>,
             Arc::new(StaticConfig { model: std::env::var("ALFRED_MODEL").unwrap_or_else(|_| "claude-sonnet-4-20250514".to_string()) }),
+            Arc::new(NullEventSink::new()),
         );
 
-        Self { provider, tools, router, caps_template: caps }
+        // 注入 SqliteEventLog（事件落盘）
+        let trace_db = workdir.join("alfred_trace.db");
+        let event_sink: Arc<dyn alfred_core::EventSink> = Arc::new(
+            alfred_infra::SqliteEventLog::open(&trace_db, uuid::Uuid::new_v4().to_string())
+                .unwrap_or_else(|_| alfred_infra::SqliteEventLog::in_memory(uuid::Uuid::new_v4().to_string()).unwrap())
+        );
+        let caps = caps.with_event_sink(event_sink);
+
+        Self { provider, tools, router, caps_template: caps, loop_opts: LoopOptions::with_defaults() }
     }
 
-    /// 测试用 mock 构建辅助
-    pub fn new_mock() -> Self {
-        use async_trait::async_trait;
-        use alfred_core::provider::{Provider, ProviderCtx, ProviderStream};
-        use alfred_proto::{
-            ProviderError, ProviderRequest, StreamChunk, StopReason,
-            ModelDesc, ModelTier, ModelCaps, Pricing, ThinkingSpec,
-            ThinkingFormat, ThinkingLevel, ThinkingLevelMap, RouterConfig,
-            ComplexityRouting, ComplexityAssessor, SubagentModelPolicy,
+    /// 从本地 LLM 配置构建（用于评测/本地部署）
+    ///
+    /// token 直接传入，不通过环境变量间接传递（避免 unsafe set_var）。
+    pub fn new_from_llm_config(
+        workdir: std::path::PathBuf,
+        base_url: &str,
+        model: &str,
+        auth_mode: &str,
+        token: Option<&str>,
+        profile_id: Option<&str>,
+    ) -> Self {
+        let provider: Arc<dyn Provider> = {
+            let p = if auth_mode == "bearer" {
+                alfred_infra::AnthropicProvider::with_bearer_auth(base_url)
+            } else {
+                alfred_infra::AnthropicProvider::with_base_url(base_url)
+            };
+            let p = if let Some(pid) = profile_id { p.with_profile_id(pid) } else { p };
+            Arc::new(p)
         };
-        use alfred_core::{ModelCatalog, ModelRouter};
 
-        struct MockProvider;
-        #[async_trait]
-        impl Provider for MockProvider {
-            async fn stream(&self, _req: &ProviderRequest, _ctx: &ProviderCtx) -> Result<ProviderStream, ProviderError> {
-                let stream = futures::stream::iter(vec![
-                    Ok(StreamChunk::TextDelta("mock".to_string())),
-                    Ok(StreamChunk::Stop(StopReason::EndTurn)),
-                ]);
-                Ok(Box::pin(stream))
-            }
-            fn capabilities(&self) -> alfred_core::ProviderCaps {
-                alfred_core::ProviderCaps {
-                    supports_thinking: false, supports_vision: false,
-                    supports_cache_control: false, supports_tool_choice: false,
-                    max_context_tokens: 200000, max_output_tokens: 16384,
-                }
-            }
-            fn models(&self) -> &[ModelDesc] { &[] }
-        }
+        // 复用 new_production 的 caps 构建逻辑
+        let mut engine = Self::new_production(workdir);
+        engine.provider = provider;
 
-        let provider: Arc<dyn Provider> = Arc::new(MockProvider);
-        let tools = Arc::new(alfred_core::ToolRegistry::new());
-
-        let catalog = Arc::new(ModelCatalog::new());
+        // 重建 catalog/router 使用配置的 model
+        use alfred_proto::{ModelDesc, ModelTier, ModelCaps, Pricing, ThinkingSpec, ThinkingFormat, ThinkingLevel, ThinkingLevelMap, RouterConfig, ComplexityRouting, ComplexityAssessor, SubagentModelPolicy};
+        let catalog = Arc::new(alfred_core::ModelCatalog::new());
         catalog.register(ModelDesc {
-            id: "mock".to_string(), provider: "mock".to_string(),
-            display_name: "Mock".to_string(), tier: ModelTier::Standard,
-            context_window: 200000, max_output_tokens: 16384,
+            id: model.to_string(), provider: "local".to_string(),
+            display_name: model.to_string(), tier: ModelTier::Standard,
+            context_window: 128000, max_output_tokens: 8192,
             pricing: Pricing { input_per_mtok: 0.0, output_per_mtok: 0.0, cache_write_per_mtok: 0.0, cache_read_per_mtok: 0.0 },
-            caps: ModelCaps { supports_vision: false, supports_tool_use: false, supports_cache_control: false, supports_parallel_tool_use: false, supports_thinking: false, supports_json_mode: false },
+            caps: ModelCaps { supports_vision: false, supports_tool_use: true, supports_cache_control: false, supports_parallel_tool_use: true, supports_thinking: false, supports_json_mode: false },
             thinking: ThinkingSpec { format: ThinkingFormat::None, level_map: ThinkingLevelMap::default(), default_level: ThinkingLevel::Off },
             aliases: vec![],
         });
-        let router = Arc::new(ModelRouter::new(catalog, RouterConfig {
-            default_model: "mock".to_string(), fallback_model: None,
+        engine.router = Arc::new(alfred_core::ModelRouter::new(catalog, RouterConfig {
+            default_model: model.to_string(),
+            fallback_model: None,
             task_routing: std::collections::HashMap::new(),
             complexity_routing: ComplexityRouting { enabled: false, assessor: ComplexityAssessor::Heuristic, rules: vec![] },
             subagent_model: SubagentModelPolicy::Inherit,
         }));
 
-        use alfred_core::{
-            Capabilities, ConfigSource, ExecutionEnv, FileSystem, FsError, FileMetadata,
-            PermissionEngine, PermissionError, PermissionRequest, PermissionRule,
-            SandboxEngine, SandboxProfile, SandboxError, SessionHandle, SessionMode,
-            Shell, ShellKind, ShellOpts, ShellOutput, ShellError, SessionError,
-        };
-        use alfred_proto::{Message, PermissionDecision};
-
-        struct MockFs;
-        #[async_trait::async_trait]
-        impl FileSystem for MockFs {
-            async fn read(&self, _p: &std::path::Path) -> Result<Vec<u8>, FsError> { Ok(vec![]) }
-            async fn write(&self, _p: &std::path::Path, _d: &[u8]) -> Result<(), FsError> { Ok(()) }
-            async fn list(&self, _d: &std::path::Path, _p: &str) -> Result<Vec<std::path::PathBuf>, FsError> { Ok(vec![]) }
-            async fn exists(&self, _p: &std::path::Path) -> bool { false }
-            async fn metadata(&self, _p: &std::path::Path) -> Result<FileMetadata, FsError> {
-                Ok(FileMetadata { size: 0, is_dir: false, is_read_only: false, modified: None })
-            }
-        }
-        struct MockShell;
-        #[async_trait::async_trait]
-        impl Shell for MockShell {
-            async fn execute(&self, _c: &alfred_core::CommandSpec, _o: &ShellOpts) -> Result<ShellOutput, ShellError> {
-                Ok(ShellOutput { stdout: String::new(), stderr: String::new(), exit_code: 0, duration_ms: 0 })
-            }
-            fn supported_shells(&self) -> &[ShellKind] { &[] }
-        }
-        struct MockExecEnv;
-        impl ExecutionEnv for MockExecEnv {
-            fn cwd(&self) -> &std::path::Path { std::path::Path::new("/tmp") }
-            fn env_vars(&self) -> &std::collections::HashMap<String, String> { static EMPTY: std::sync::OnceLock<std::collections::HashMap<String, String>> = std::sync::OnceLock::new(); EMPTY.get_or_init(|| std::collections::HashMap::new()) }
-            fn platform(&self) -> alfred_core::Platform { alfred_core::Platform::Linux }
-        }
-        struct MockSess(alfred_proto::SessionId);
-        #[async_trait::async_trait]
-        impl SessionHandle for MockSess {
-            fn id(&self) -> &alfred_proto::SessionId { &self.0 }
-            async fn append_message(&self, _m: Message) -> Result<usize, SessionError> { Ok(0) }
-            async fn active_messages(&self) -> Result<Vec<Message>, SessionError> { Ok(vec![]) }
-            async fn estimate_tokens(&self) -> Result<u32, SessionError> { Ok(0) }
-            fn mode(&self) -> SessionMode { SessionMode::Normal }
-            async fn set_mode(&self, _m: SessionMode) {}
-            fn injection(&self) -> &alfred_core::injection::InjectionChannels { unimplemented!() }
-        }
-        struct MockPerm;
-        #[async_trait::async_trait]
-        impl PermissionEngine for MockPerm {
-            async fn check(&self, _r: &PermissionRequest, _c: &Capabilities) -> Result<PermissionDecision, PermissionError> {
-                Ok(PermissionDecision::Allow)
-            }
-            fn add_rule(&self, _r: PermissionRule) {}
-            fn rules(&self) -> &[PermissionRule] { &[] }
-        }
-        struct MockSandbox;
-        #[async_trait::async_trait]
-        impl SandboxEngine for MockSandbox {
-            async fn validate_path(&self, _p: &std::path::Path, _m: alfred_core::AccessMode) -> Result<(), SandboxError> { Ok(()) }
-            async fn validate_command(&self, _c: &alfred_core::CommandSpec) -> Result<(), SandboxError> { Ok(()) }
-            async fn validate_network(&self, _h: &str) -> Result<(), SandboxError> { Ok(()) }
-            fn platform_profile(&self) -> SandboxProfile { unimplemented!() }
-        }
-        struct MockConfig;
-        impl ConfigSource for MockConfig {
-            fn get(&self, _k: &str) -> Option<serde_json::Value> { None }
-        }
-
-        let caps = Capabilities::minimal(
-            Arc::new(MockFs), Arc::new(MockShell), Arc::new(MockExecEnv),
-            Arc::new(MockSess(alfred_proto::SessionId::new())),
-            Arc::new(MockPerm), Arc::new(MockSandbox),
-            Arc::new(MockConfig),
-        );
-
-        Self { provider, tools, router, caps_template: caps }
+        // 注入 credential 到 loop_opts
+        let mut opts = LoopOptions::with_defaults();
+        opts.model = Some(model.to_string());
+        opts.credential = token
+            .filter(|s| !s.is_empty())
+            .map(|t| alfred_proto::Credential::OAuth { token: t.to_string(), refresh_token: None })
+            .unwrap_or(alfred_proto::Credential::None);
+        engine.loop_opts = opts;
+        engine
     }
 }

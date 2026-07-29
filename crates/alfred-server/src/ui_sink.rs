@@ -6,12 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time;
 use tracing::warn;
 
 use alfred_core::ui::{UiSink, UiTimeouts};
-use alfred_proto::{AgentEvent, CancelReason, UiRequest, UiResponse};
+use alfred_proto::{AgentEvent, CancelReason, UiPanelKind, UiRequest, UiResponse};
 
 use crate::session_mgr::SessionManager;
 
@@ -22,7 +22,6 @@ pub struct ServerUiSink {
     session_id: alfred_proto::SessionId,
     event_tx: mpsc::Sender<AgentEvent>,
     event_broadcast: tokio::sync::broadcast::Sender<AgentEvent>,
-    pending_respond: Arc<Mutex<Option<oneshot::Receiver<serde_json::Value>>>>,
     timeouts: UiTimeouts,
 }
 
@@ -47,7 +46,6 @@ impl ServerUiSink {
             session_id,
             event_tx,
             event_broadcast,
-            pending_respond: Arc::new(Mutex::new(None)),
             timeouts: UiTimeouts::default(),
         }
     }
@@ -104,10 +102,16 @@ impl UiSink for ServerUiSink {
             return UiResponse::Cancelled { reason: CancelReason::Disconnected };
         }
 
-        // 3. 推送 UiPending 事件
-        let event = AgentEvent::MessageDelta {
-            text: format!("[ui_request: {:?}]", req),
+        // 3. 推送 UiPending 事件（通知前端有交互请求待处理）
+        let panel = match req {
+            UiRequest::PermissionAsk(_) => UiPanelKind::PermissionAsk,
+            UiRequest::UserQuestion(_) => UiPanelKind::UserQuestion,
+            UiRequest::PlanApproval(_) => UiPanelKind::PlanApproval,
+            UiRequest::VerificationPrompt(_) => UiPanelKind::VerificationPrompt,
+            UiRequest::FileEditor(_) => UiPanelKind::FileEditor,
+            UiRequest::Custom(custom) => UiPanelKind::Custom(custom.kind.clone()),
         };
+        let event = AgentEvent::UiPending { panel };
         let _ = self.event_tx.send(event).await;
 
         // 4. 等待 respond 或超时
@@ -134,7 +138,7 @@ mod tests {
     use crate::session_mgr::SessionManager;
     use alfred_proto::{
         UiRequest, PermissionAskRequest, PermissionScope, RiskLevel,
-        UiResponse, CancelReason, PermissionResponse, PermissionAction,
+        UiResponse, CancelReason,
     };
 
     #[tokio::test]
@@ -157,7 +161,7 @@ mod tests {
         let (event_tx, _event_rx) = mpsc::channel(256);
 
         // 用很短的超时
-        let sink = ServerUiSink::new(mgr.clone(), "tenant-a".to_string(), session_id.clone(), event_tx);
+        let _sink = ServerUiSink::new(mgr.clone(), "tenant-a".to_string(), session_id.clone(), event_tx);
         // 临时覆盖 timeouts
         // 由于 timeouts 是字段，我们直接测试 interact 超时
         // 由于无法轻松覆盖，我们用默认超时但不在测试中等待

@@ -24,3 +24,6 @@ chrono = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 alfred-infra = { path = "../alfred-infra" }
+
+[lints]
+workspace = true

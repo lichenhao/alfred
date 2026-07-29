@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 
 use alfred_proto::{
-    CacheScope, PerceptionCategory, ToolDefinition, ToolError, ToolInput, ToolMetadata,
+    CacheScope, PerceptionCategory, ToolDefinition, ToolError, ToolInput,
     ToolResult,
 };
 

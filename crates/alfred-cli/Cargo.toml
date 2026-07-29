@@ -17,6 +17,11 @@ alfred-tools = { path = "../alfred-tools" }
 alfred-extensions = { path = "../alfred-extensions" }
 alfred-server = { path = "../alfred-server" }
 alfred-sdk = { path = "../alfred-sdk" }
+alfred-memory = { path = "../alfred-memory" }
+alfred-perception = { path = "../alfred-perception" }
+alfred-verification = { path = "../alfred-verification" }
+alfred-permission = { path = "../alfred-permission" }
+alfred-sandbox = { path = "../alfred-sandbox" }
 clap = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 serde = { workspace = true }
@@ -30,5 +35,10 @@ parking_lot = { workspace = true }
 async-trait = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
+toml = "0.8"
+dashmap = { workspace = true }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

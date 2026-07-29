@@ -62,21 +62,28 @@ dependencies = [
  "alfred-core",
  "alfred-extensions",
  "alfred-infra",
+ "alfred-memory",
+ "alfred-perception",
+ "alfred-permission",
  "alfred-proto",
+ "alfred-sandbox",
  "alfred-sdk",
  "alfred-server",
  "alfred-tools",
+ "alfred-verification",
  "anyhow",
  "async-trait",
  "axum",
  "chrono",
  "clap",
+ "dashmap",
  "parking_lot",
  "serde",
  "serde_json",
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]
@@ -99,6 +106,7 @@ dependencies = [
 name = "alfred-core"
 version = "0.1.0"
 dependencies = [
+ "alfred-memory",
  "alfred-proto",
  "async-stream",
  "async-trait",
@@ -114,6 +122,19 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "alfred-eval"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
 ]
 
 [[package]]
@@ -215,6 +236,7 @@ name = "alfred-permission"
 version = "0.1.0"
 dependencies = [
  "alfred-core",
+ "alfred-memory",
  "alfred-proto",
  "async-trait",
  "futures",
@@ -289,9 +311,14 @@ dependencies = [
  "alfred-core",
  "alfred-extensions",
  "alfred-infra",
+ "alfred-memory",
+ "alfred-perception",
+ "alfred-permission",
  "alfred-proto",
+ "alfred-sandbox",
  "alfred-swarm",
  "alfred-tools",
+ "alfred-verification",
  "async-stream",
  "async-trait",
  "axum",
@@ -349,6 +376,7 @@ dependencies = [
  "futures",
  "parking_lot",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
@@ -364,6 +392,7 @@ name = "alfred-verification"
 version = "0.1.0"
 dependencies = [
  "alfred-core",
+ "alfred-memory",
  "alfred-proto",
  "async-trait",
  "futures",

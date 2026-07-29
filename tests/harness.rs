@@ -15,15 +15,15 @@ use tokio_util::sync::CancellationToken;
 
 use alfred_core::{
     AccessMode, Capabilities, CommandSpec, ConfigSource, ExecutionEnv, FileSystem, FileMetadata,
-    FsError, InjectionChannels, LoopOptions, MemoryEngine, NoopEventSink, PermissionEngine,
+    FsError, InjectionChannels, LoopOptions, NullEventSink, PermissionEngine,
     Platform, PromptConfig, PromptCtx, PromptRegistry, SandboxEngine, SandboxProfile, Session,
     SessionHandle, SessionMode, Shell, ShellError, ShellKind, ShellOpts, ShellOutput,
-    ToolRegistry, register_default_sections,
+    register_default_sections,
 };
 use alfred_proto::{
-    CancelReason, ContentBlock, Message, PermissionAction, PermissionDecision,
-    PermissionError, PermissionRequest, PermissionResponse, ProviderCaps, ProviderError,
-    ProviderRequest, SandboxError, SessionConfig, SessionError, SessionId, StreamChunk, StopReason,
+    Message, PermissionDecision,
+    PermissionError, ProviderCaps, ProviderError,
+    ProviderRequest, PermissionRequest, SandboxError, SessionConfig, SessionError, SessionId, StreamChunk, StopReason,
     Usage,
 };
 
@@ -255,17 +255,23 @@ impl alfred_core::Provider for MockProvider {
 // 构造函数
 // ═══════════════════════════════════════════════════════════════
 
-/// 构建测试用 Capabilities（全部 mock，Noop 填充可选能力）
+/// 构建测试用 Capabilities（全部 mock，真实 in-memory 可选能力）
 pub fn build_test_caps() -> Capabilities {
     let session = Arc::new(mock_session_handle());
-    Capabilities::minimal(
+    Capabilities::builder(
         Arc::new(MockFs),
         Arc::new(MockShell),
         Arc::new(MockExecEnv),
         session,
         Arc::new(MockPermission),
         Arc::new(MockSandbox),
+        Arc::new(alfred_memory::InMemoryMemoryEngine::new()) as Arc<dyn alfred_core::MemoryEngine>,
+        Arc::new(alfred_core::NoopPerceptionEngine),
+        Arc::new(alfred_core::NoopVerificationEngine),
+        Arc::new(alfred_core::EmptyMcpRegistry),
+        Arc::new(alfred_memory::SimpleCompactor::default()) as Arc<dyn alfred_core::Compactor>,
         Arc::new(MockConfigSource),
+        Arc::new(NullEventSink::new()),
     )
 }
 

@@ -5,7 +5,6 @@
 //! 数据恢复不由 EventSink 负责（由各 crate 的 SQLite 状态表保证），
 //! EventSink 仅记录事件序列用于可观测/可重放/黑盒测试。
 
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -80,12 +79,13 @@ pub struct TraceEvent {
     pub seq: u64,
 }
 
-/// Noop 实现（精简部署/测试用）
-pub struct NoopEventSink {
+/// NullEventSink — 不落盘的事件接收器（精简部署用）
+/// 丢弃所有事件是真实语义（用户选择不持久化 trace），非跳过逻辑
+pub struct NullEventSink {
     trace_id: String,
 }
 
-impl NoopEventSink {
+impl NullEventSink {
     pub fn new() -> Self {
         Self {
             trace_id: uuid::Uuid::new_v4().to_string(),
@@ -97,13 +97,13 @@ impl NoopEventSink {
     }
 }
 
-impl Default for NoopEventSink {
+impl Default for NullEventSink {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl EventSink for NoopEventSink {
+impl EventSink for NullEventSink {
     fn append(&self, _event: TraceEvent) {}
 
     fn enter_span(&self, _span: SpanContext) -> String {
@@ -123,7 +123,7 @@ mod tests {
 
     #[test]
     fn test_noop_event_sink() {
-        let sink = NoopEventSink::with_trace_id("test-trace".to_string());
+        let sink = NullEventSink::with_trace_id("test-trace".to_string());
         assert_eq!(sink.current_trace_id(), "test-trace");
 
         let event = TraceEvent {

@@ -2,12 +2,10 @@
 //!
 //! HTTP/3 优先 → HTTP/2 → HTTP/1.1 降级 + 并发控制 + 限流
 
-use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use dashmap::DashMap;
-use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 
 use alfred_proto::NetworkError;
@@ -170,12 +168,12 @@ impl NetClient {
             h1_client: reqwest::Client::builder()
                 .timeout(timeout)
                 .build()
-                .expect("reqwest client"),
+                .unwrap_or_else(|_| reqwest::Client::new()),
             h2_client: reqwest::Client::builder()
                 .timeout(timeout)
                 .http2_prior_knowledge()
                 .build()
-                .expect("reqwest h2 client"),
+                .unwrap_or_else(|_| reqwest::Client::new()),
             scheduler: NetScheduler::new(config),
             protocol_preference: ProtocolPreference::PreferH3,
         }

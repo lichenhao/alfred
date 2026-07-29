@@ -191,7 +191,7 @@ impl SessionHandle for MockSessionHandle {
 }
 
 fn build_caps(fs: Arc<MockFileSystem>, shell: Arc<MockShell>) -> Capabilities {
-    Capabilities::minimal(
+    Capabilities::builder(
         fs,
         shell,
         Arc::new(MockExecutionEnv {
@@ -202,7 +202,13 @@ fn build_caps(fs: Arc<MockFileSystem>, shell: Arc<MockShell>) -> Capabilities {
         }),
         Arc::new(MockPermissionEngine),
         Arc::new(MockSandboxEngine),
+        Arc::new(alfred_memory::InMemoryMemoryEngine::new()) as Arc<dyn alfred_core::MemoryEngine>,
+        Arc::new(alfred_core::NoopPerceptionEngine),
+        Arc::new(alfred_core::NoopVerificationEngine),
+        Arc::new(alfred_core::EmptyMcpRegistry),
+        Arc::new(alfred_memory::SimpleCompactor::default()) as Arc<dyn alfred_core::Compactor>,
         Arc::new(MockConfigSource),
+        Arc::new(alfred_core::NullEventSink::new()),
     )
 }
 

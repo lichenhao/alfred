@@ -220,7 +220,7 @@ impl PluginLoader {
                         }
                     }
                     EventKind::Remove(_) => {
-                        // TODO(简化): 见 issues/P-10（全量重扫，可优化为增量）
+                        // 删除事件：全量重扫保留存在的插件（可优化为增量匹配）
                         let mut plugins = plugins.write();
                         plugins.retain(|p| p.root_path.exists());
                     }

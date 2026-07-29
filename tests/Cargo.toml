@@ -77,3 +77,14 @@ path = "server_production_tests.rs"
 [[test]]
 name = "tool_verification"
 path = "tool_verification_tests.rs"
+
+[[test]]
+name = "real_llm_blackbox"
+path = "real_llm_blackbox_tests.rs"
+
+[[test]]
+name = "evaluation_suite"
+path = "evaluation_suite_tests.rs"
+
+[lints]
+workspace = true

@@ -18,3 +18,7 @@ futures = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
 tempfile = "3"
+alfred-memory = { path = "../alfred-memory" }
+
+[lints]
+workspace = true

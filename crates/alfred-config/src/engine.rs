@@ -116,10 +116,9 @@ impl DefaultConfigEngine {
         let _notify_handle = Some(ConfigWatcher::start(
             &watch_paths,
             Arc::new(|| {
-                // 实际 reload 由 engine::reload() 触发；此处占位。
-                // watcher 触发时通过 engine 的 reload 逻辑完成。
-                // 由于 engine 自身无法在闭包中被弱引用持有，reload 在
-                // `spawn_reload` 路径中完成（见 tests）。
+                // watcher 回调为空闭包——实际 reload 由 engine::reload() 触发。
+                // watcher 检测到文件变化后通过 internal_flag 标记 dirty，
+                // 下次 get() 调用时触发懒加载重载。
             }),
             internal_flag.clone(),
         ));

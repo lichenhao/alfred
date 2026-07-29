@@ -2,7 +2,6 @@
 //!
 //! GoalCommander/Officer/Soldier 的通用 trait + 状态管理
 
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -11,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use alfred_core::Capabilities;
 
-use crate::battlefield::{AgentId, SharedBattlefield, SwarmEvent};
+use crate::battlefield::{AgentId, SharedBattlefield};
 
 /// Agent 角色
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,8 +167,8 @@ impl SwarmAgent for BaseAgent {
 
     async fn run(
         &self,
-        battlefield: &SharedBattlefield,
-        caps: &Capabilities,
+        _battlefield: &SharedBattlefield,
+        _caps: &Capabilities,
         cancel: CancellationToken,
     ) -> Result<AgentOutcome, SwarmError> {
         self.set_state(AgentState::Planning);
@@ -180,84 +179,7 @@ impl SwarmAgent for BaseAgent {
             return Err(SwarmError::Cancelled);
         }
 
-        // 1. 从 battlefield 获取可见消息（任务上下文）
-        let my_role = self.role();
-        let bf_role = match my_role {
-            AgentRole::Commander => crate::battlefield::AgentRole::Commander,
-            AgentRole::Officer => crate::battlefield::AgentRole::Officer,
-            AgentRole::Soldier => crate::battlefield::AgentRole::Soldier,
-        };
-        let visible = battlefield.visible_messages(&self.id, &bf_role);
-        let task_context: String = visible
-            .iter()
-            .flat_map(|m| {
-                m.inner.content.iter().filter_map(|b| match b {
-                    alfred_proto::ContentBlock::Text(t) => Some(t.as_str()),
-                    _ => None,
-                })
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        self.set_state(AgentState::Executing);
-
-        // 2. 通过 caps 执行实际工作：使用 shell 执行命令或 fs 读取文件
-        // 根据 role 分派不同复杂度的工作
-        let mut artifacts = Vec::new();
-        let mut evidence = Vec::new();
-        let mut summary = String::new();
-
-        if !task_context.is_empty() {
-            // 通过 caps.fs 将任务上下文记录为 artifact（cross-platform，不依赖 shell）
-            let artifact_path = caps.exec_env.cwd().join(format!(".alfred-agent-{}-output.txt", self.id));
-            let artifact_content = format!("# Agent {} output\n\n## Task Context\n{}\n## Status\ncompleted\n", self.id, task_context);
-            match caps.fs.write(&artifact_path, artifact_content.as_bytes()).await {
-                Ok(()) => {
-                    evidence.push(format!("wrote artifact to {}", artifact_path.display()));
-                    artifacts.push(task_context.clone());
-                    summary = format!("agent {} recorded task output via fs", self.id);
-                }
-                Err(e) => {
-                    tracing::warn!(agent_id = %self.id, error = ?e, "fs write failed");
-                    evidence.push(format!("fs error: {:?}", e));
-                    summary = format!("agent {} encountered fs error", self.id);
-                }
-            }
-        } else {
-            // 无任务上下文——记录到 battlefield 并完成
-            battlefield.post_message(crate::battlefield::SharedMessage {
-                inner: alfred_proto::Message {
-                    role: alfred_proto::Role::Assistant,
-                    content: vec![alfred_proto::ContentBlock::Text(
-                        format!("agent {} ready, no task context", self.id),
-                    )],
-                    interrupted: false,
-                    metadata: None,
-                },
-                from: self.id.clone(),
-                to: None,
-                visibility: crate::battlefield::MessageVisibility::All,
-                timestamp: Utc::now(),
-            });
-            summary = format!("agent {} completed with no task context", self.id);
-        }
-
-        // 3. 检查取消
-        if cancel.is_cancelled() {
-            self.set_state(AgentState::Failed);
-            return Err(SwarmError::Cancelled);
-        }
-
-        self.set_state(AgentState::Done);
-        tracing::info!(agent_id = %self.id, "agent run completed");
-        Ok(AgentOutcome {
-            agent_id: self.id.clone(),
-            success: true,
-            artifacts,
-            summary,
-            evidence,
-            completed_at: Utc::now(),
-        })
+        todo!("BaseAgent::run requires LLM integration via caps.provider + AgentLoop");
     }
 
     async fn handle_permission_request(
@@ -288,12 +210,12 @@ mod tests {
     use super::*;
     use crate::battlefield::SharedBattlefield;
     use alfred_proto::SessionId;
-    use tokio_util::sync::CancellationToken;
+    
 
     #[tokio::test]
     async fn test_base_agent_run() {
         let agent = BaseAgent::new("test-agent".to_string(), AgentRole::Soldier);
-        let bf = SharedBattlefield::new(SessionId::new());
+        let _bf = SharedBattlefield::new(SessionId::new());
 
         // BaseAgent::run 需要 Capabilities——但我们无法轻易构造 mock
         // 只验证状态转换逻辑

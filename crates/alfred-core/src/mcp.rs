@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 
-use alfred_proto::{ToolDefinition, ToolError, ToolResult};
+use alfred_proto::{ToolDefinition, ToolResult};
 
 use crate::capability::Capabilities;
 
@@ -76,40 +76,43 @@ pub enum McpError {
     ExecutionError(String),
 }
 
-/// Noop 实现
-pub struct NoopMcpRegistry;
+/// Empty MCP registry — 无 MCP server 注册时的真实实现
+/// list_servers 返回空 vec 是真实语义（确实没有 server），不是跳过逻辑
+pub struct EmptyMcpRegistry;
 
 #[async_trait]
-impl McpRegistry for NoopMcpRegistry {
+impl McpRegistry for EmptyMcpRegistry {
     async fn list_servers(&self) -> Vec<McpServerInfo> {
         vec![]
     }
 
-    async fn list_tools(&self, _: &str) -> Result<Vec<ToolDefinition>, McpError> {
-        Ok(vec![])
+    async fn list_tools(&self, server: &str) -> Result<Vec<ToolDefinition>, McpError> {
+        Err(McpError::ServerNotFound(server.to_string()))
     }
 
     async fn call_tool(
         &self,
-        _: &str,
+        server: &str,
         _: &str,
         _: serde_json::Value,
         _: &Capabilities,
     ) -> Result<ToolResult, McpError> {
-        Err(McpError::ServerNotFound("noop".to_string()))
+        Err(McpError::ServerNotFound(server.to_string()))
     }
 
-    async fn list_resources(&self, _: &str) -> Result<Vec<McpResource>, McpError> {
-        Ok(vec![])
+    async fn list_resources(&self, server: &str) -> Result<Vec<McpResource>, McpError> {
+        Err(McpError::ServerNotFound(server.to_string()))
     }
 
-    async fn read_resource(&self, _: &str, _: &str) -> Result<Vec<u8>, McpError> {
-        Ok(vec![])
+    async fn read_resource(&self, server: &str, _: &str) -> Result<Vec<u8>, McpError> {
+        Err(McpError::ServerNotFound(server.to_string()))
     }
 
-    fn register_server(&self, _: McpServerConfig) {}
+    fn register_server(&self, config: McpServerConfig) {
+        tracing::warn!(server = %config.name, "MCP server registration ignored — no MCP client implementation available");
+    }
 
-    async fn reconnect(&self, _: &str) -> Result<(), McpError> {
-        Ok(())
+    async fn reconnect(&self, server: &str) -> Result<(), McpError> {
+        Err(McpError::ServerNotFound(server.to_string()))
     }
 }

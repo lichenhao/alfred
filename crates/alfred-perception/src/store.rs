@@ -14,7 +14,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
 
-use alfred_core::{CallEdge, CallNode, Location, Symbol};
+use alfred_core::{CallEdge, Location, Symbol};
 use alfred_proto::PerceptionError;
 
 /// 感知数据存储（SQLite 投影 + 内存索引）
@@ -181,11 +181,11 @@ impl PerceptionStore {
 
         // 按 path 分组
         let mut by_path: std::collections::HashMap<PathBuf, Vec<Symbol>> = std::collections::HashMap::new();
-        for (name, _kind, path_str, line, col, end_line) in rows {
+        for (name, kind_str, path_str, line, col, end_line) in rows {
             let path = PathBuf::from(&path_str);
             let sym = Symbol {
                 name,
-                kind: alfred_core::SymbolKind::Function, // 简化：从字符串恢复 kind
+                kind: parse_symbol_kind(&kind_str),
                 location: Location {
                     path: path.clone(),
                     line,
@@ -236,5 +236,21 @@ impl PerceptionStore {
             .map_err(|e| PerceptionError::ParseError(e.to_string()))?;
         self.symbol_index.lock().clear();
         Ok(())
+    }
+}
+
+/// 从字符串恢复 SymbolKind（与 `format!("{:?}", kind)` 对应）
+fn parse_symbol_kind(s: &str) -> alfred_core::SymbolKind {
+    use alfred_core::SymbolKind;
+    match s {
+        "Function" => SymbolKind::Function,
+        "Struct" => SymbolKind::Struct,
+        "Enum" => SymbolKind::Enum,
+        "Trait" => SymbolKind::Trait,
+        "Module" => SymbolKind::Module,
+        "Constant" => SymbolKind::Constant,
+        "TypeAlias" => SymbolKind::TypeAlias,
+        "Macro" => SymbolKind::Macro,
+        _ => SymbolKind::Function, // 未知类型降级为 Function（最常见）
     }
 }

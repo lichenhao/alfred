@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use alfred_core::{
     AccessMode, Capabilities, CommandSpec, ConfigSource, ExecutionEnv, FileSystem, FileMetadata,
-    FsError, InjectionChannels, LoopOptions, MemoryEngine, NoopEventSink, PermissionEngine,
+    FsError, InjectionChannels, LoopOptions, MemoryEngine, NullEventSink, PermissionEngine,
     Platform, PromptConfig, PromptCtx, PromptRegistry, SandboxEngine, SandboxProfile, Session,
     SessionHandle, SessionMode, Shell, ShellError, ShellKind, ShellOpts, ShellOutput,
     ToolRegistry, register_default_sections,
@@ -229,14 +229,20 @@ pub fn build_tool_registry() -> Arc<ToolRegistry> {
 }
 
 pub fn build_caps() -> Capabilities {
-    Capabilities::minimal(
+    Capabilities::builder(
         Arc::new(MockFs),
         Arc::new(MockShell),
         Arc::new(MockExecEnv),
         Arc::new(mock_session_handle()),
         Arc::new(MockPermission),
         Arc::new(MockSandbox),
+        Arc::new(alfred_memory::InMemoryMemoryEngine::new()) as Arc<dyn alfred_core::MemoryEngine>,
+        Arc::new(alfred_core::NoopPerceptionEngine),
+        Arc::new(alfred_core::NoopVerificationEngine),
+        Arc::new(alfred_core::EmptyMcpRegistry),
+        Arc::new(alfred_memory::SimpleCompactor::default()) as Arc<dyn alfred_core::Compactor>,
         Arc::new(MockConfigSource),
+        Arc::new(NullEventSink::new()),
     )
 }
 

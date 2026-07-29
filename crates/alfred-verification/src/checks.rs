@@ -341,7 +341,7 @@ impl AcceptanceCheck for LlmJudgeCheck {
         // 构造 ProviderCtx
         let ctx = alfred_core::ProviderCtx {
             cancel: caps.cancel.clone(),
-            usage_sink: std::sync::Arc::new(alfred_core::NoopUsageSink),
+            usage_sink: std::sync::Arc::new(alfred_core::NullUsageSink),
             trace_span: tracing::Span::current(),
         };
 

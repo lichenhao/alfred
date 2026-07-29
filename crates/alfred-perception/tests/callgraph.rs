@@ -95,19 +95,22 @@ pub fn caller() {
 }
 
 #[tokio::test]
-async fn diagnostics_returns_empty() {
+async fn diagnostics_returns_empty_for_valid_code() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("a.rs");
     fs::write(&path, "fn main() {}\n").unwrap();
 
     let engine = FileBasedPerceptionEngine::with_cwd();
-    let diags = engine.diagnostics(&path).await.unwrap();
-    assert!(diags.is_empty());
+    // tree-sitter 诊断：有效代码应无诊断
+    let result = engine.diagnostics(&path).await;
+    assert!(result.is_ok(), "diagnostics should succeed with tree-sitter");
+    assert!(result.unwrap().is_empty(), "valid code should have no diagnostics");
 }
 
 #[tokio::test]
-async fn lsp_status_unavailable() {
+async fn lsp_status_ready() {
     let engine = FileBasedPerceptionEngine::with_cwd();
     use alfred_perception::LspStatus;
-    assert_eq!(engine.lsp_status(), LspStatus::Unavailable);
+    // tree-sitter 提供语法诊断，lsp_status 为 Ready
+    assert_eq!(engine.lsp_status(), LspStatus::Ready);
 }

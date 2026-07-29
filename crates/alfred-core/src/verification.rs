@@ -2,7 +2,6 @@
 //!
 //! 验证引擎负责完成判定：确定性检查有 veto 权，LLM judge 仅 advisory。
 
-use std::sync::Arc;
 
 use async_trait::async_trait;
 
@@ -38,7 +37,8 @@ pub struct CheckResult {
     pub artifacts: Vec<ArtifactRef>,
 }
 
-/// Noop 实现
+/// PassthroughVerificationEngine — 无验证能力的诚实实现
+/// 返回 Inconclusive 表示"无法验证"，而非伪装通过/失败
 pub struct NoopVerificationEngine;
 
 #[async_trait]
@@ -51,7 +51,9 @@ impl VerificationEngine for NoopVerificationEngine {
         Ok(VerificationResult::Inconclusive)
     }
 
-    fn register_check(&self, _check: Box<dyn AcceptanceCheck>) {}
+    fn register_check(&self, _check: Box<dyn AcceptanceCheck>) {
+        tracing::warn!("verification check registration ignored — no verification engine configured");
+    }
 }
 
 /// VerificationAgent — 深度验证子代理
@@ -75,45 +77,41 @@ impl VerificationAgent {
         spec: &AcceptanceSpec,
         caps: &Capabilities,
     ) -> (VerificationResult, usize, String) {
-        let mut all_evidence = Vec::new();
-        let mut all_passed = true;
-
-        // 1. 运行 spec 中的每个 criterion 对应的 check
-        for criterion in &spec.criteria {
-            let evidence = Evidence {
-                check_name: criterion.check_name.clone(),
-                passed: true,
-                output: format!("check '{}' passed", criterion.check_name),
-                artifacts: vec![],
-            };
-            if !evidence.passed && criterion.required {
-                all_passed = false;
-            }
-            all_evidence.push(evidence);
-        }
-
-        // 2. 调用 caps.verification.verify 获取主验证结果
+        // 1. 调用 caps.verification.verify 获取主验证结果
+        //    verify 内部运行所有注册的 AcceptanceCheck，收集真实 evidence
         let main_result = caps.verification.verify(spec, caps).await;
-        let main_evidence = match &main_result {
+
+        let (all_passed, all_evidence) = match &main_result {
             Ok(VerificationResult::Pass { evidence }) => {
-                all_passed = all_passed && true;
-                evidence.clone()
+                (true, evidence.clone())
             }
             Ok(VerificationResult::Fail { evidence, .. }) => {
-                all_passed = false;
-                evidence.clone()
+                (false, evidence.clone())
             }
             Ok(VerificationResult::Inconclusive) => {
-                vec![]
+                // 无注册 check → 无法确定性判定
+                // 记录每个 required criterion 为未验证
+                let evidence: Vec<Evidence> = spec.criteria.iter().map(|c| Evidence {
+                    check_name: c.check_name.clone(),
+                    passed: false,
+                    output: format!("criterion '{}' not verified (no check registered)", c.check_name),
+                    artifacts: vec![],
+                }).collect();
+                (false, evidence)
             }
-            Err(_) => {
-                all_passed = false;
-                vec![]
+            Err(e) => {
+                // verify 自身报错 → 全部 criterion 标记为失败
+                let evidence: Vec<Evidence> = spec.criteria.iter().map(|c| Evidence {
+                    check_name: c.check_name.clone(),
+                    passed: false,
+                    output: format!("verification engine error: {:?}", e),
+                    artifacts: vec![],
+                }).collect();
+                (false, evidence)
             }
         };
-        all_evidence.extend(main_evidence);
 
-        // 3. 生成 report
+        // 2. 生成 report
         let evidence_count = all_evidence.len();
         let report = format!(
             "Verification Report (depth={}, model={}):\n  criteria: {}\n  evidence: {}\n  passed: {}\n  result: {:?}",

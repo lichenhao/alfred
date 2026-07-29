@@ -23,3 +23,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 async-stream = "0.3"
+alfred-memory = { path = "../alfred-memory" }
+
+[lints]
+workspace = true
