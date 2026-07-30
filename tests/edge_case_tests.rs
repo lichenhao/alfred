@@ -137,6 +137,7 @@ async fn edge_tool_permission_denied() {
         cancel: CancellationToken::new(),
         event_sink: Arc::new(NullEventSink::new()),
             ui_sink: Arc::new(alfred_core::NoopUiSink),
+            provider: None,
     };
 
     let session = Arc::new(parking_lot::RwLock::new(Session {

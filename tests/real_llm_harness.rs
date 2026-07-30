@@ -113,6 +113,7 @@ impl RealLlmBuilder {
             cancel: CancellationToken::new(),
             event_sink,
             ui_sink: Arc::new(alfred_core::NoopUiSink),
+            provider: None,
         };
 
         // Session

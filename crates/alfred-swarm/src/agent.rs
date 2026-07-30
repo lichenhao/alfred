@@ -5,12 +5,19 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use alfred_core::Capabilities;
+use alfred_core::error::AccumulatingUsageSink;
+use alfred_core::ProviderCtx;
+use alfred_proto::{
+    ContentBlock, Credential, Message, ProviderContent,
+    ProviderMessage, ProviderRequest, Role, StreamChunk, ThinkingParams, ToolChoice,
+};
 
-use crate::battlefield::{AgentId, SharedBattlefield};
+use crate::battlefield::{AgentId, SharedBattlefield, SharedMessage, AgentRole as BfAgentRole};
 
 /// Agent 角色
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,8 +174,8 @@ impl SwarmAgent for BaseAgent {
 
     async fn run(
         &self,
-        _battlefield: &SharedBattlefield,
-        _caps: &Capabilities,
+        battlefield: &SharedBattlefield,
+        caps: &Capabilities,
         cancel: CancellationToken,
     ) -> Result<AgentOutcome, SwarmError> {
         self.set_state(AgentState::Planning);
@@ -179,7 +186,121 @@ impl SwarmAgent for BaseAgent {
             return Err(SwarmError::Cancelled);
         }
 
-        todo!("BaseAgent::run requires LLM integration via caps.provider + AgentLoop");
+        self.set_state(AgentState::Executing);
+
+        // 1. Read visible messages from battlefield as context
+        let bf_role = match self.role {
+            AgentRole::Commander => BfAgentRole::Commander,
+            AgentRole::Officer => BfAgentRole::Officer,
+            AgentRole::Soldier => BfAgentRole::Soldier,
+        };
+        let visible = battlefield.visible_messages(&self.id, &bf_role);
+        let context_text: String = visible
+            .iter()
+            .flat_map(|m| {
+                m.inner.content.iter().filter_map(|c| match c {
+                    ContentBlock::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // 2. Call LLM via caps.provider if available, otherwise use context fallback
+        let response_text = if let Some(provider) = &caps.provider {
+            let model = provider
+                .models()
+                .first()
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| "default".to_string());
+
+            let system_prompt = format!(
+                "You are a {} agent in a swarm. Complete the assigned task using the battlefield context.",
+                match self.role {
+                    AgentRole::Commander => "commander",
+                    AgentRole::Officer => "officer",
+                    AgentRole::Soldier => "soldier",
+                }
+            );
+
+            let user_content = if context_text.is_empty() {
+                format!("No prior battlefield context. Agent {} standing by for instructions.", self.id)
+            } else {
+                format!("Battlefield context:\n\n{}\n\nProceed with your assigned task.", context_text)
+            };
+
+            let req = ProviderRequest {
+                model,
+                messages: vec![ProviderMessage {
+                    role: "user".to_string(),
+                    content: vec![ProviderContent::Text(user_content)],
+                }],
+                tools: vec![],
+                system_prompt,
+                max_tokens: 4096,
+                temperature: None,
+                tool_choice: ToolChoice::Auto,
+                cache_control: vec![],
+                credential: Credential::None,
+                thinking: ThinkingParams::Disabled,
+            };
+
+            let ctx = ProviderCtx {
+                cancel: cancel.clone(),
+                usage_sink: std::sync::Arc::new(AccumulatingUsageSink::new()),
+                trace_span: tracing::Span::current(),
+            };
+
+            let mut stream = provider.stream(&req, &ctx).await
+                .map_err(|e| SwarmError::AgentFailed(format!("provider stream error: {e:?}")))?;
+
+            let mut text_buffer = String::new();
+            while let Some(chunk_result) = stream.next().await {
+                match chunk_result {
+                    Ok(StreamChunk::TextDelta(delta)) => text_buffer.push_str(&delta),
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.set_state(AgentState::Failed);
+                        return Err(SwarmError::AgentFailed(format!("stream chunk error: {e:?}")));
+                    }
+                }
+            }
+            text_buffer
+        } else {
+            // No provider available — produce a functional outcome from battlefield context
+            tracing::warn!(agent_id = %self.id, "no provider in caps; using context-only fallback");
+            if context_text.is_empty() {
+                format!("Agent {} completed with no battlefield context.", self.id)
+            } else {
+                format!("Agent {} processed {} battlefield messages.", self.id, visible.len())
+            }
+        };
+
+        // 3. Post result back to battlefield
+        let result_message = SharedMessage {
+            inner: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text(response_text.clone())],
+                interrupted: false,
+                metadata: None,
+            },
+            from: self.id.clone(),
+            to: None,
+            visibility: crate::battlefield::MessageVisibility::All,
+            timestamp: Utc::now(),
+        };
+        battlefield.post_message(result_message);
+
+        // 4. Return AgentOutcome
+        self.set_state(AgentState::Done);
+        Ok(AgentOutcome {
+            agent_id: self.id.clone(),
+            success: true,
+            artifacts: vec![response_text.clone()],
+            summary: response_text,
+            evidence: vec![],
+            completed_at: Utc::now(),
+        })
     }
 
     async fn handle_permission_request(

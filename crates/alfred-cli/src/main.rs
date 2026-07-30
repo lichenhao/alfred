@@ -43,29 +43,142 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(Command::Continue { session_id }) => {
             tracing::info!("continuing session: {}", session_id);
-            todo!("Continue session: requires SessionStore integration to restore session state");
+            use alfred_infra::SqliteSessionStore;
+            use alfred_core::session::SessionStore;
+            use alfred_proto::SessionId;
+
+            let db_path = alfred_cli::headless::alfred_home().join("sessions.db");
+            match SqliteSessionStore::open(&db_path) {
+                Ok(store) => {
+                    let sid = SessionId(session_id.clone());
+                    match store.load(&sid).await {
+                        Ok(sess) => {
+                            tracing::info!(
+                                session_id = %session_id,
+                                messages = sess.conversation.messages.len(),
+                                "session loaded; continue mode not fully wired into run_headless yet"
+                            );
+                            println!(
+                                "Session {} loaded ({} messages). \
+                                 Continue mode requires further integration with run_headless.",
+                                session_id,
+                                sess.conversation.messages.len()
+                            );
+                        }
+                        Err(e) => {
+                            println!("Session not found: {} ({:?})", session_id, e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!("Failed to open session store at {}: {:?}", db_path.display(), e);
+                }
+            }
         }
         Some(Command::Sessions) => {
-            todo!("Sessions: requires SessionStore integration to list persisted sessions");
+            use alfred_infra::SqliteSessionStore;
+            use alfred_core::session::{SessionStore, SessionFilter};
+
+            let db_path = alfred_cli::headless::alfred_home().join("sessions.db");
+            match SqliteSessionStore::open(&db_path) {
+                Ok(store) => {
+                    match store.list(&SessionFilter::default()).await {
+                        Ok(sessions) => {
+                            if sessions.is_empty() {
+                                println!("No sessions found.");
+                            } else {
+                                println!(
+                                    "{:<40} {:<20} {:<6} {:<8}",
+                                    "ID", "Updated", "Msgs", "Tokens"
+                                );
+                                for meta in &sessions {
+                                    println!(
+                                        "{:<40} {:<20} {:<6} {:<8}",
+                                        meta.id.as_str(),
+                                        meta.updated_at.format("%Y-%m-%d %H:%M"),
+                                        meta.message_count,
+                                        meta.total_tokens
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            println!("Failed to list sessions: {:?}", e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!("Failed to open session store at {}: {:?}", db_path.display(), e);
+                }
+            }
         }
         Some(Command::Extensions { action }) => {
             use alfred_cli::cli::ExtensionsAction;
+            use alfred_extensions::PluginLoader;
+
             match action {
                 ExtensionsAction::List => {
-                    println!("Extensions:");
+                    let loader = PluginLoader::new();
+                    let plugins_dir = alfred_cli::headless::alfred_home().join("plugins");
+                    if plugins_dir.is_dir() {
+                        if let Err(e) = loader.load_dir(&plugins_dir) {
+                            println!("Error loading plugins: {}", e);
+                        }
+                    }
+                    let plugins = loader.list();
+                    if plugins.is_empty() {
+                        println!("No extensions loaded.");
+                    } else {
+                        println!("Extensions:");
+                        for name in &plugins {
+                            println!("  {}", name);
+                        }
+                    }
                 }
                 ExtensionsAction::Load { path } => {
-                    println!("Loading extension from: {}", path);
+                    let loader = PluginLoader::new();
+                    let path = std::path::Path::new(path);
+                    match loader.load_dir(path) {
+                        Ok(loaded) => {
+                            if loaded.is_empty() {
+                                println!("No plugins found at {}", path.display());
+                            } else {
+                                println!("Loaded {} plugin(s):", loaded.len());
+                                for name in &loaded {
+                                    println!("  {}", name);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            println!("Error loading plugins from {}: {}", path.display(), e);
+                        }
+                    }
                 }
                 ExtensionsAction::Unload { name } => {
-                    println!("Unloading extension: {}", name);
+                    // Unload requires a persistent loader registry (server mode).
+                    // In CLI mode each invocation creates a fresh loader.
+                    println!(
+                        "Cannot unload '{}' in CLI mode. Unload is only available in server mode with a persistent plugin registry.",
+                        name
+                    );
                 }
             }
         }
         Some(Command::ImportCc { source, dest, name }) => {
-            println!("Importing cc plugin: {} from {}", name, source);
-            if let Some(d) = dest {
-                println!("  dest: {}", d);
+            use alfred_extensions::import_claude_code;
+
+            let src_path = std::path::Path::new(source);
+            let dest_dir = match dest {
+                Some(d) => std::path::PathBuf::from(d),
+                None => alfred_cli::headless::alfred_home().join("plugins"),
+            };
+            match import_claude_code(src_path, &dest_dir, name) {
+                Ok(plugin_dir) => {
+                    println!("Imported plugin '{}' to {}", name, plugin_dir.display());
+                }
+                Err(e) => {
+                    println!("Error importing plugin: {}", e);
+                }
             }
         }
         None => {

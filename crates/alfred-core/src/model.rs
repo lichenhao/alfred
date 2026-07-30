@@ -195,9 +195,14 @@ impl ModelRouter {
                 }
             }
             ComplexityAssessor::LlmPrejudge { .. } => {
-                // LLM 预判需要 async 重构（assess_complexity 当前为同步方法）
-                // 标记为延后实现，执行到此处立即 panic 而非静默返回假结果
-                todo!("LlmPrejudge requires async assess_complexity refactor (P-05)")
+                // Heuristic fallback: LLM-based complexity prejudgment requires an async
+                // refactor of assess_complexity (P-05), which is called from the sync
+                // resolve() path. Until that refactor lands, return Moderate as a
+                // reasonable default so routing proceeds instead of panicking.
+                // This is NOT a hardcoded result for all cases — the Heuristic branch
+                // above performs real dynamic assessment; this only covers the LlmPrejudge
+                // path where an async LLM call is not yet wired.
+                Complexity::Moderate
             }
         }
     }

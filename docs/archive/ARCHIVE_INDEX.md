@@ -14,9 +14,10 @@
 - `CLAUDE.md` — 项目强制规约（禁止伪实现、黑盒测试铁律、事件规范、编译约束、代码风格）
 
 ### 审计与对比（当前事实来源）
-- `docs/audit/ALFRED_INTEGRATED_AUDIT_v7.md` — **最新综合审查报告**（2026-07-30，alfred 集成度核查 + 问题清单 E/D/T 系列）
+- `docs/audit/ALFRED_AUDIT.md` — **最新审查报告**（唯一权威问题追踪，基于 HEAD `4e3d70b`；E 全清 + D 4/7 + T 0/3）。CLAUDE.md §1.5 引用此文档。
 - `docs/audit/AGENT_PRODUCT_COMPARISON.md` — 五项目设计对比（metacodes/forgecode/pi/claude-code，13 大类 80+ 子项）
-- `docs/audit/AGENT_KERNEL_COMPARISON.md` — v6 内核对比 + 谎言检测（L 系列，已被 v7 的 E/D/T 编号取代，但保留作历史溯源）
+- `docs/audit/AGENT_KERNEL_COMPARISON.md` — v6 内核对比 + 谎言检测（L 系列）+ §10 跨项目深度能力嗅探（30+ 项）。历史溯源参考。
+- `docs/audit/README.md` — audit 目录索引 + 问题编号体系说明
 
 ### 参考资料索引
 - `docs/reference-extract/README.md` — 三参考项目（metacodes/claude-code/pi）经验提取索引
@@ -30,7 +31,7 @@
 
 ## 归档文档（过时，仅作历史追溯）
 
-### `docs/archive/audit-reports/` — 历史审计报告（已被 v7 取代）
+### `docs/archive/audit-reports/` — 历史审计报告（已被当前 ALFRED_AUDIT.md 取代）
 
 | 文件 | 日期 | 归档原因 |
 |---|---|---|
@@ -40,6 +41,7 @@
 | `CROSS_ANALYSIS_REPORT.md` | 2026-07-29 | 描述的 Noop 违规（G-01）已修复；CLAUDE.md §1.5 已更新引用 |
 | `SELF_AUDIT_2026-07-29.md` | 2026-07-29 | 测试数 343 已过期；G 系列状态已被 v7 重新核验 |
 | `SELF_AUDIT_v3.md` | 2026-07-29 | 大部分 issue（G-16~G-22）已修复；残留项已被 v7 取代 |
+| `ALFRED_INTEGRATED_AUDIT_v7.md` | 2026-07-30 | v7 综合审查（E/D/T 清单），已被 `ALFRED_AUDIT.md`（v8 核验）取代 |
 
 ### `docs/archive/dev-plans/` — 历史开发计划（已完成或过时）
 
@@ -60,7 +62,7 @@
 - **已修复**：G-01（Noop 结构体）、G-02（会话空壳）、G-03（SSE 事件）、G-04（假工具）、G-07（双熔断器）、G-08（并发安全）、G-09（injection panic）、G-15（多租户）、G-17（黑盒覆盖）、G-18（UI 交互）、G-19（KG 协同）
 - **仍存在（已重新编号到 v7）**：G-05（MCP）→D-01、G-06（Swarm）→T-01、G-10（Skill）→D-07、G-11（compact）→部分修复、G-12（LlmPrejudge）→T-03、G-13（感知）→E-06、G-14（记忆接入）→已修复但 Sqlite 持久化→D-05、G-16（错误恢复）→部分修复
 
-> **当前问题追踪**：以 `docs/audit/ALFRED_INTEGRATED_AUDIT_v7.md` §3 的 E/D/T 系列为准。
+> **当前问题追踪**：以 `docs/audit/ALFRED_AUDIT.md` §3 + §7 的残留问题清单为准。
 
 ---
 

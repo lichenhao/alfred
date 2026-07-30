@@ -15,6 +15,7 @@ use crate::mcp::McpRegistry;
 use crate::memory::MemoryEngine;
 use crate::perception::PerceptionEngine;
 use crate::permission::{PermissionEngine, PermissionMode};
+use crate::provider::Provider;
 use crate::sandbox::SandboxEngine;
 use crate::session::SessionHandle;
 use crate::shell::Shell;
@@ -42,6 +43,7 @@ pub struct Capabilities {
     pub cancel: CancellationToken,
     pub event_sink: Arc<dyn EventSink>,
     pub ui_sink: Arc<dyn UiSink>,
+    pub provider: Option<Arc<dyn Provider>>,
 }
 
 impl Capabilities {
@@ -81,6 +83,7 @@ impl Capabilities {
             cancel: CancellationToken::new(),
             event_sink,
             ui_sink: Arc::new(crate::ui::NoopUiSink),
+            provider: None,
         }
     }
 
@@ -116,7 +119,14 @@ impl Capabilities {
             cancel: self.cancel.clone(),
             event_sink: self.event_sink.clone(),
             ui_sink: self.ui_sink.clone(),
+            provider: self.provider.clone(),
         }
+    }
+
+    /// 替换 provider（用于 Swarm agent 注入 LLM provider）
+    pub fn with_provider(mut self, provider: Arc<dyn Provider>) -> Self {
+        self.provider = Some(provider);
+        self
     }
 }
 

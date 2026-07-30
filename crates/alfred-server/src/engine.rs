@@ -281,13 +281,20 @@ impl EngineHandle {
             fn injection(&self) -> &alfred_core::injection::InjectionChannels { &self.injection }
         }
 
-        struct StaticConfig { model: String }
-        impl ConfigSource for StaticConfig {
+        /// Adapter: bridges alfred_config::DefaultConfigEngine (ConfigEngine trait)
+        /// to alfred_core::ConfigSource trait expected by Capabilities::builder.
+        struct ConfigEngineAdapter {
+            engine: alfred_config::DefaultConfigEngine,
+        }
+        impl ConfigEngineAdapter {
+            fn new(engine: alfred_config::DefaultConfigEngine) -> Self {
+                Self { engine }
+            }
+        }
+        impl ConfigSource for ConfigEngineAdapter {
             fn get(&self, key: &str) -> Option<serde_json::Value> {
-                match key {
-                    "model" => Some(serde_json::Value::String(self.model.clone())),
-                    _ => None,
-                }
+                let merged = alfred_config::ConfigEngine::raw_merged(&self.engine);
+                alfred_config::get_by_path(&merged, key).cloned()
             }
         }
 
@@ -296,12 +303,33 @@ impl EngineHandle {
         let (nt_tx, nt_rx) = tokio::sync::mpsc::channel::<String>(16);
         let _ = (steer_tx, fu_tx, nt_tx);
 
+        // D-02 修复：使用 DefaultConfigEngine 加载 ~/.alfred/config.toml 和 .alfred/config.toml
+        let config_dir = workdir.join(".alfred");
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_default();
+        let user_config = std::path::Path::new(&home).join(".alfred").join("config.toml");
+        let config_engine = match alfred_config::DefaultConfigEngine::load(
+            &config_dir,
+            Some(&user_config),
+            serde_json::Value::Object(serde_json::Map::new()),
+        ) {
+            Ok(engine) => engine,
+            Err(e) => {
+                tracing::warn!(error = ?e, "DefaultConfigEngine load failed, using empty config");
+                alfred_config::DefaultConfigEngine::from_layers(vec![])
+            }
+        };
+
         // D-05 修复：使用 SqliteMemoryEngine 跨重启持久化记忆
         let memory_db = workdir.join("alfred_memory.db");
         let memory_engine: Arc<dyn MemoryEngine> =
             match alfred_memory::SqliteMemoryEngine::open(&memory_db) {
                 Ok(engine) => Arc::new(engine),
-                Err(_) => Arc::new(alfred_memory::InMemoryMemoryEngine::new()),
+                Err(e) => {
+                    tracing::warn!(error = ?e, "SqliteMemoryEngine open failed, falling back to InMemory");
+                    Arc::new(alfred_memory::InMemoryMemoryEngine::new())
+                }
             };
 
         let caps = Capabilities::builder(
@@ -328,7 +356,7 @@ impl EngineHandle {
             Arc::new(alfred_verification::DefaultVerificationEngine::new()),
             Arc::new(StdioMcpRegistry::new()),
             Arc::new(alfred_memory::SimpleCompactor::default()) as Arc<dyn alfred_core::Compactor>,
-            Arc::new(StaticConfig { model: std::env::var("ALFRED_MODEL").unwrap_or_else(|_| "claude-sonnet-4-20250514".to_string()) }),
+            Arc::new(ConfigEngineAdapter::new(config_engine)),
             Arc::new(NullEventSink::new()),
         );
 

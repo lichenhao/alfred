@@ -1008,6 +1008,7 @@ impl LoopEngine {
                 let caps = Capabilities {
                     fs, shell, exec_env, session, permission, sandbox,
                     memory, perception, verification, mcp, hooks, compactor, config, cancel, event_sink, ui_sink,
+                    provider: None,
                 };
                 let id = tc.id.clone();
                 let tc_for_hook = tc.clone();

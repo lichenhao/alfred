@@ -43,7 +43,7 @@
 
 ### 1.5 已知违规清单（需修复）
 
-> **最新状态见 `docs/audit/ALFRED_INTEGRATED_AUDIT_v7.md` §3**。历史 issue 已归档至 `issues/archive-G-series/` 与 `issues/archive-P-series/`。
+> **最新状态见 `docs/audit/ALFRED_AUDIT.md`**。历史 issue 已归档至 `issues/archive-G-series/` 与 `issues/archive-P-series/`；历史审计报告归档至 `docs/archive/audit-reports/`。
 
 以下违规已修复（勿回退）：
 - ~~`Capabilities::minimal()` 填充 7 个 Noop~~ → 已改为 `Capabilities::builder()` 强制注入（G-01）
@@ -51,14 +51,20 @@
 - ~~SSE 事件缺生命周期变体~~ → 已补充完整（G-03）
 - ~~多租户硬编码 `"default"`~~ → tenant_id 已贯通（G-15）
 - ~~AgentTool 未注册~~ → 已注册（G-04）
+- ~~权限 scope 全硬编码 `Exec`~~ → 已按工具类型精确映射（E-01，v8 修复）
+- ~~RiskLevel 全硬编码 `Medium`~~ → 已按工具 5 级分类（E-02，v8 修复）
+- ~~Plan 模式空壳~~ → 已接入工具过滤 + 提示注入（E-03，v8 修复）
+- ~~overflow 误判（NetworkFailure→compact）~~ → 已独立分流（E-04，v8 修复）
+- ~~NullUsageSink 硬编码~~ → CostBudgetGuard 已独立工作（E-05，v8 修复）
+- ~~LSP 状态误导（Ready）~~ → 已诚实回退 Unavailable（E-06，v8 修复）
+- ~~StdioMcpRegistry/SqliteMemoryEngine/WebSearch/WebFetch/Skill 未接入~~ → 已接入生产（D-01/05/06/07，v8 修复）
 
-当前仍需修复的高优先级项（E/D/T 系列，详见 v7 审计）：
-- **E-01**：`agent_loop.rs` 权限 scope 全硬编码 `Exec`（应为 Read/Write/Net/Mcp 按工具分类）
-- **E-03**：Plan 模式空壳——`PlanGateTool` 设模式但 `agent_loop` 不读取（无工具过滤/提示注入）
-- **E-05**：`NullUsageSink` 硬编码——成本预算 fuse 永不触发
-- **E-04**：`NetworkFailure` 误判为 context overflow（应 match `ContextOverflow` 变体）
-- **D 系列**：`StdioMcpRegistry`/`SqliteMemoryEngine`/`SqliteSessionStore`/`DefaultConfigEngine`/`PluginLoader`/`WebSearchTool`/`WebFetchTool`/`SkillTool` 实装但未接入 CLI/server 生产路径
-- **T 系列**：`BaseAgent::run`/`decompose_goal`/`LlmPrejudge` 为 `todo!()`
+当前仍需修复的项（详见 v8 审计 §7）：
+- **D-02**：`DefaultConfigEngine` 未接入（CLI/server 用 inline `EmptyConfig`/`StaticConfig` stub）
+- **D-03**：`PluginLoader`/`import_claude_code` 未接入（`main.rs` Extensions/ImportCc 仍 `println!` stub）
+- **D-04**：`SqliteSessionStore` 未接入（`main.rs` Continue/Sessions 仍 `todo!()` panic）
+- **T-01/T-02**：`BaseAgent::run`/`decompose_goal` 仍 `todo!()`（Swarm 不可用）
+- **T-03**：`LlmPrejudge` 仍 `todo!()`
 
 ---
 

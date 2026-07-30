@@ -667,6 +667,7 @@ async fn eval_security_permission_denied_blocks_execution() {
         cancel: tokio_util::sync::CancellationToken::new(),
         event_sink: Arc::new(NullEventSink::new()),
             ui_sink: Arc::new(alfred_core::NoopUiSink),
+            provider: None,
     };
 
     let session = Arc::new(parking_lot::RwLock::new(alfred_core::Session {

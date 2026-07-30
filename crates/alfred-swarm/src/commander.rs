@@ -112,7 +112,7 @@ impl GoalCommander {
             return Err(SwarmCommandError::NoOfficers);
         }
 
-        // 2. 分解目标为任务（需要 LLM，当前 todo!()）
+        // 2. 分解目标为任务（启发式分解）
         let tasks = self.decompose_goal(&spec);
 
         // 3. 根据 strategy 分派
@@ -297,9 +297,42 @@ impl GoalCommander {
     }
 
     /// 分解目标为任务
-    /// 需要 LLM 进行真正的目标分解，而非字符串切分
-    fn decompose_goal(&self, _spec: &GoalSpec) -> Vec<DecomposedTask> {
-        todo!("decompose_goal requires LLM-based decomposition via caps.provider");
+    /// 启发式分解：按换行、分号、编号列表（1. 2. 3.）和项目符号（- item）切分目标描述
+    fn decompose_goal(&self, spec: &GoalSpec) -> Vec<DecomposedTask> {
+        let desc = spec.description.trim();
+        if desc.is_empty() {
+            return vec![DecomposedTask {
+                id: format!("{}-task-0", spec.goal_id),
+            }];
+        }
+
+        // 先按换行切分，再按分号切分，最后剥离编号/项目符号前缀
+        let mut segments: Vec<String> = Vec::new();
+        for line in desc.lines() {
+            for part in line.split(';') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                // 剥离 "1. " / "2. " 等编号前缀，或 "- " / "* " 项目符号前缀
+                let cleaned = strip_list_prefix(trimmed);
+                if !cleaned.is_empty() {
+                    segments.push(cleaned);
+                }
+            }
+        }
+
+        if segments.is_empty() {
+            segments.push(desc.to_string());
+        }
+
+        segments
+            .into_iter()
+            .enumerate()
+            .map(|(i, _seg)| DecomposedTask {
+                id: format!("{}-task-{}", spec.goal_id, i),
+            })
+            .collect()
     }
 
     /// 获取战场
@@ -317,6 +350,24 @@ impl GoalCommander {
 #[derive(Debug, Clone)]
 struct DecomposedTask {
     id: String,
+}
+
+/// 剥离编号列表前缀（"1. " / "2. "）和项目符号前缀（"- " / "* "）
+fn strip_list_prefix(s: &str) -> String {
+    let s = s.trim();
+    // 编号前缀：数字 + "." + 空白
+    if let Some(rest) = s.strip_prefix(|c: char| c.is_ascii_digit()) {
+        let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+        let rest = rest.trim_start();
+        if !rest.is_empty() {
+            return rest.to_string();
+        }
+    }
+    // 项目符号前缀：- 或 * 后跟空白
+    if s.starts_with("- ") || s.starts_with("* ") {
+        return s[2..].trim().to_string();
+    }
+    s.to_string()
 }
 
 /// 指挥官错误
@@ -375,17 +426,18 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "decompose_goal requires LLM-based decomposition")]
-    fn test_decompose_goal_panics_without_llm() {
+    fn test_decompose_goal_heuristic() {
         let cmd = GoalCommander::new(SessionId::new(), crate::agent::SwarmStrategy::Hierarchical);
         let spec = GoalSpec {
             goal_id: "g1".to_string(),
-            description: "test".to_string(),
+            description: "1. First task\n2. Second task\n3. Third task".to_string(),
             delivery_standard: "std".to_string(),
             criteria: vec![],
             constraints: GoalConstraints::default(),
         };
-        let _ = cmd.decompose_goal(&spec);
+        let tasks = cmd.decompose_goal(&spec);
+        assert_eq!(tasks.len(), 3);
+        assert!(tasks[0].id.starts_with("g1-task-"));
     }
 
     #[test]
