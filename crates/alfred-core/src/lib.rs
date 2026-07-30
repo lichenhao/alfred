@@ -56,7 +56,7 @@ pub use shell::{Shell, ShellKind, ShellOpts, ShellOutput, ShellError};
 pub use tool::{Tool, ToolRegistry, ToolUpdate};
 pub use ui::{UiSink, UiTimeouts, NoopUiSink};
 pub use verification::{VerificationEngine, AcceptanceCheck, CheckResult, VerificationAgent, NoopVerificationEngine};
-pub use error::{UsageSink, NullUsageSink};
+pub use error::{UsageSink, NullUsageSink, AccumulatingUsageSink};
 pub use fuse::{SameToolErrorTracker, ZeroGainTracker, CostBudgetGuard, MaxIterationsGuard};
 pub use prompt::{PromptRegistry, PromptSection, PromptConfig, PromptCtx, sections::register_default_sections};
 pub use trace::{EventSink, NullEventSink, TraceEvent, SpanContext, EventSource};

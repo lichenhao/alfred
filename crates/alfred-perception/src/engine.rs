@@ -368,8 +368,9 @@ impl PerceptionEngine for FileBasedPerceptionEngine {
     }
 
     fn lsp_status(&self) -> LspStatus {
-        // tree-sitter 提供语法诊断（不需 LSP server），
-        // 但完整 LSP 功能（定义跳转/引用查找）仍需 LSP client
-        LspStatus::Ready
+        // tree-sitter 提供语法诊断（diagnostics 方法），
+        // 但完整 LSP 功能（定义跳转/引用查找/实时增量）未实现。
+        // 诚实标注为 Unavailable——tree-sitter diagnostics 不等同于 LSP。
+        LspStatus::Unavailable
     }
 }

@@ -189,14 +189,20 @@ impl LoopEngine {
                     self.retry_count += 1;
                     let max_retries = 3u32;
 
-                    // 判断错误类型决定恢复策略
+                    // E-04 修复：正确分类错误类型
                     let is_rate_limit = matches!(e, ErrorKind::Provider(alfred_proto::ProviderError::RateLimit { .. }));
                     let is_server_error = matches!(e, ErrorKind::Provider(alfred_proto::ProviderError::ServerError { .. }));
                     let is_network = matches!(e, ErrorKind::Provider(alfred_proto::ProviderError::NetworkFailure(_)) | ErrorKind::Network(_));
+                    // 检测上下文溢出：InvalidRequest 中包含 context_length/max_tokens 关键词
+                    let is_context_overflow = matches!(
+                        e,
+                        ErrorKind::Provider(alfred_proto::ProviderError::InvalidRequest(ref msg))
+                            if msg.contains("context") || msg.contains("too long") || msg.contains("maximum")
+                    );
 
-                    if is_network && self.retry_count <= max_retries {
-                        // 上下文溢出 → 强制 compact 后重试
-                        tracing::warn!(trace_id = %self.trace_id, retry = self.retry_count, "context overflow, forcing compact");
+                    if is_context_overflow && self.retry_count <= max_retries {
+                        // 上下文溢出 → 强制 compact 后重试（不退避）
+                        tracing::warn!(trace_id = %self.trace_id, retry = self.retry_count, "context overflow detected, forcing compact");
                         let compactor = self.caps.compactor.clone();
                         let mut conv_clone = {
                             let sess_guard = self.sess.read();
@@ -213,7 +219,7 @@ impl LoopEngine {
                     }
 
                     if self.retry_count <= max_retries && (is_rate_limit || is_server_error || is_network) {
-                        // 可重试错误 → 指数退避 + jitter
+                        // 可重试错误 → 指数退避 + jitter（不 compact）
                         let base_ms = 500u64;
                         let backoff_ms = base_ms * 2u64.pow(self.retry_count - 1);
                         let jitter = (uuid::Uuid::new_v4().as_u128() as u64) % 200;
@@ -529,11 +535,28 @@ impl LoopEngine {
         };
 
         // 2. memory context injection: load_project_memory → kg_scoped_recall → task_frontier
-        let system_prompt = self.build_system_prompt().await;
+        let mut system_prompt = self.build_system_prompt().await;
+
+        // E-03 修复：Plan 模式——过滤工具集 + 注入 plan-mode 系统提示
+        let session_mode = self.caps.session.mode();
+        let is_plan_mode = matches!(session_mode, alfred_proto::SessionMode::Plan { .. });
 
         // 3. build ProviderRequest
         let messages = self.render_messages();
-        let tool_defs = self.tools.list();
+        // Plan 模式下只提供只读工具（Read/Glob/Grep/Task）
+        let tool_defs = if is_plan_mode {
+            let all_tools = self.tools.list();
+            let plan_allowed = ["Read", "Glob", "Grep", "Task"];
+            all_tools.into_iter()
+                .filter(|t| plan_allowed.contains(&t.name.as_str()))
+                .collect::<Vec<_>>()
+        } else {
+            self.tools.list()
+        };
+
+        if is_plan_mode {
+            system_prompt.push_str("\n\n## PLAN MODE\nYou are in plan mode. Do NOT make any changes to files. Use only read-only tools to investigate and produce a plan. When ready, use the PlanGate tool to exit plan mode and submit your plan.\n");
+        }
         // cache_control: 在 system_prompt 末尾 + 最后一条 user 消息处设置断点
         // 借鉴 cc 的 cache_control: {type: "ephemeral"} 策略
         let cache_control = {
@@ -571,7 +594,7 @@ impl LoopEngine {
         // 5. provider.stream
         let ctx = crate::provider::ProviderCtx {
             cancel: self.caps.cancel.clone(),
-            usage_sink: Arc::new(crate::error::NullUsageSink),
+            usage_sink: Arc::new(crate::error::AccumulatingUsageSink::new()),
             trace_span: tracing::Span::current(),
         };
 
@@ -844,11 +867,22 @@ impl LoopEngine {
                 input: tc.input.clone(),
             };
 
+            // 查找工具实例以获取属性（is_read_only 等）
+            let tool_instance = self.tools.get(&tc.name);
+            let is_read_only = tool_instance.as_ref().map(|t| t.is_read_only()).unwrap_or(false);
+
+            // E-01 修复：按工具类型动态映射 PermissionScope
+            // E-02 修复：按 is_read_only + scope 动态映射 RiskLevel
+            let (scope, risk_level) = infer_permission(&tc.name, is_read_only, &tc.input);
+
+            // target：优先从 input 提取实际操作对象（路径/URL/命令），回退到工具名
+            let target = extract_permission_target(&tc.name, &tc.input);
+
             // permission check
             let perm_req = alfred_proto::PermissionRequest {
                 tool_name: tc.name.clone(),
-                scope: alfred_proto::PermissionScope::Exec,
-                target: tc.name.clone(),
+                scope,
+                target: target.clone(),
                 input: tc.input.clone(),
             };
             let perm = self.caps.permission.check(&perm_req, &self.caps).await;
@@ -872,10 +906,10 @@ impl LoopEngine {
                     let ui_req = alfred_proto::UiRequest::PermissionAsk(
                         alfred_proto::PermissionAskRequest {
                             tool_name: tc.name.clone(),
-                            scope: alfred_proto::PermissionScope::Exec,
-                            target: tc.name.clone(),
+                            scope,
+                            target: target.clone(),
                             input: tc.input.clone(),
-                            risk_level: alfred_proto::RiskLevel::Medium,
+                            risk_level,
                             options: vec![],
                         },
                     );
@@ -1535,4 +1569,78 @@ pub enum ContinuePoint {
     MaxTokens,        // 5
     ToolDispatch,     // 6
     ErrorRecovery,    // 7
+}
+
+// ── 权限推断辅助函数（E-01/E-02 修复）──
+
+/// 按工具名+属性推断 PermissionScope 和 RiskLevel
+fn infer_permission(
+    tool_name: &str,
+    is_read_only: bool,
+    _input: &serde_json::Value,
+) -> (alfred_proto::PermissionScope, alfred_proto::RiskLevel) {
+    use alfred_proto::{PermissionScope, RiskLevel};
+
+    match tool_name {
+        // 只读工具
+        "Read" | "Glob" | "Grep" => (PermissionScope::Read, RiskLevel::Safe),
+        // 写工具
+        "Write" | "Edit" => (PermissionScope::Write, RiskLevel::High),
+        // 命令执行
+        "Bash" => (PermissionScope::Exec, RiskLevel::Critical),
+        // 网络工具
+        "WebSearch" | "WebFetch" => (PermissionScope::Net, RiskLevel::Low),
+        // MCP/Skill 工具
+        "Skill" | "Agent" | "Task" => (PermissionScope::Mcp, RiskLevel::Medium),
+        // 记忆/验证/问答
+        "MemoryStore" | "Verify" | "AskUser" | "PlanGate" => {
+            if is_read_only {
+                (PermissionScope::Read, RiskLevel::Safe)
+            } else {
+                (PermissionScope::Write, RiskLevel::Medium)
+            }
+        }
+        // 未知工具——保守处理
+        _ => {
+            if is_read_only {
+                (PermissionScope::Read, RiskLevel::Low)
+            } else {
+                (PermissionScope::Exec, RiskLevel::High)
+            }
+        }
+    }
+}
+
+/// 从工具输入中提取权限校验的 target（实际操作对象）
+fn extract_permission_target(tool_name: &str, input: &serde_json::Value) -> String {
+    match tool_name {
+        "Read" | "Write" | "Edit" | "Glob" | "Grep" => {
+            input.get("file_path")
+                .or_else(|| input.get("path"))
+                .or_else(|| input.get("pattern"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(tool_name)
+                .to_string()
+        }
+        "Bash" => {
+            input.get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or(tool_name)
+                .to_string()
+        }
+        "WebFetch" | "WebSearch" => {
+            input.get("url")
+                .or_else(|| input.get("query"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(tool_name)
+                .to_string()
+        }
+        "MemoryStore" => {
+            input.get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or(tool_name)
+                .to_string()
+        }
+        _ => tool_name.to_string(),
+    }
 }

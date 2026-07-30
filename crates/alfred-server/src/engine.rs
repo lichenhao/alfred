@@ -103,7 +103,7 @@ impl EngineHandle {
             Shell, ShellKind, ShellOpts, ShellOutput, ShellError, SessionError,
             ModelCatalog, ModelRouter,
             MemoryEngine,
-            EmptyMcpRegistry, NullEventSink,
+            StdioMcpRegistry, NullEventSink,
         };
         use alfred_proto::{
             ModelDesc, ModelTier, ModelCaps, Pricing, ThinkingSpec,
@@ -132,6 +132,10 @@ impl EngineHandle {
             tools.register("Task", std::sync::Arc::new(TaskTool::new()));
             tools.register("MemoryStore", std::sync::Arc::new(MemoryStoreTool::new()));
             tools.register("AskUser", std::sync::Arc::new(AskUserTool::new()));
+            tools.register("WebSearch", std::sync::Arc::new(WebSearchTool::new()));
+            tools.register("WebFetch", std::sync::Arc::new(WebFetchTool::new()));
+            tools.register("Skill", std::sync::Arc::new(SkillTool::new()));
+            tools.register("PlanGate", std::sync::Arc::new(PlanGateTool::new()));
         }
         let tools = Arc::new(tools);
 
@@ -292,6 +296,14 @@ impl EngineHandle {
         let (nt_tx, nt_rx) = tokio::sync::mpsc::channel::<String>(16);
         let _ = (steer_tx, fu_tx, nt_tx);
 
+        // D-05 修复：使用 SqliteMemoryEngine 跨重启持久化记忆
+        let memory_db = workdir.join("alfred_memory.db");
+        let memory_engine: Arc<dyn MemoryEngine> =
+            match alfred_memory::SqliteMemoryEngine::open(&memory_db) {
+                Ok(engine) => Arc::new(engine),
+                Err(_) => Arc::new(alfred_memory::InMemoryMemoryEngine::new()),
+            };
+
         let caps = Capabilities::builder(
             Arc::new(RealFs { root: workdir.clone() }),
             Arc::new(RealShell { cwd: workdir.clone() }),
@@ -311,10 +323,10 @@ impl EngineHandle {
             }),
             Arc::new(alfred_permission::DefaultPermissionEngine::new()),
             Arc::new(alfred_sandbox::DefaultSandboxEngine::new(alfred_sandbox::SandboxConfig::default())),
-            Arc::new(alfred_memory::InMemoryMemoryEngine::new()) as Arc<dyn MemoryEngine>,
+            memory_engine,
             Arc::new(alfred_perception::FileBasedPerceptionEngine::new(&workdir)),
             Arc::new(alfred_verification::DefaultVerificationEngine::new()),
-            Arc::new(EmptyMcpRegistry),
+            Arc::new(StdioMcpRegistry::new()),
             Arc::new(alfred_memory::SimpleCompactor::default()) as Arc<dyn alfred_core::Compactor>,
             Arc::new(StaticConfig { model: std::env::var("ALFRED_MODEL").unwrap_or_else(|_| "claude-sonnet-4-20250514".to_string()) }),
             Arc::new(NullEventSink::new()),

@@ -19,7 +19,7 @@ members = [
     "tests",
     "benches/eval",
 ]
-exclude = ["spikes"]
+exclude = ["docs/archive/dev-plans/spikes"]
 
 [workspace.package]
 edition = "2024"

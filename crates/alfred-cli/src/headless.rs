@@ -88,6 +88,10 @@ pub async fn run_headless(args: &CliArgs) -> Result<()> {
         tools.register("Task", Arc::new(TaskTool::new()));
         tools.register("MemoryStore", Arc::new(MemoryStoreTool::new()));
         tools.register("AskUser", Arc::new(AskUserTool::new()));
+        tools.register("WebSearch", Arc::new(WebSearchTool::new()));
+        tools.register("WebFetch", Arc::new(WebFetchTool::new()));
+        tools.register("Skill", Arc::new(SkillTool::new()));
+        tools.register("PlanGate", Arc::new(PlanGateTool::new()));
     }
 
     // prompt registry — 注册内置 section
@@ -262,7 +266,7 @@ fn build_headless_caps(
         SessionHandle, SessionMode,
         Shell, ShellKind, ShellOpts, ShellOutput, ShellError, SessionError,
         injection, MemoryEngine,
-        EmptyMcpRegistry, NullEventSink,
+        StdioMcpRegistry, NullEventSink,
     };
     use alfred_proto::Message;
 
@@ -382,6 +386,14 @@ fn build_headless_caps(
         fn get(&self, _k: &str) -> Option<serde_json::Value> { None }
     }
 
+    // D-05 修复：使用 SqliteMemoryEngine 跨重启持久化记忆
+    let memory_db = std::path::Path::new(".").join(".alfred").join("alfred_memory.db");
+    let memory_engine: Arc<dyn MemoryEngine> =
+        match alfred_memory::SqliteMemoryEngine::open(&memory_db) {
+            Ok(engine) => Arc::new(engine),
+            Err(_) => Arc::new(alfred_memory::InMemoryMemoryEngine::new()),
+        };
+
     Capabilities::builder(
         Arc::new(LocalFs),
         Arc::new(LocalShell),
@@ -401,10 +413,10 @@ fn build_headless_caps(
         }),
         Arc::new(alfred_permission::DefaultPermissionEngine::new()),
         Arc::new(alfred_sandbox::DefaultSandboxEngine::new(alfred_sandbox::SandboxConfig::default())),
-        Arc::new(alfred_memory::InMemoryMemoryEngine::new()) as Arc<dyn MemoryEngine>,
+        memory_engine,
         Arc::new(alfred_perception::FileBasedPerceptionEngine::new(".")),
         Arc::new(alfred_verification::DefaultVerificationEngine::new()),
-        Arc::new(EmptyMcpRegistry),
+        Arc::new(StdioMcpRegistry::new()),
         Arc::new(alfred_memory::SimpleCompactor::default()) as Arc<dyn alfred_core::Compactor>,
         Arc::new(EmptyConfig),
         Arc::new(NullEventSink::new()),

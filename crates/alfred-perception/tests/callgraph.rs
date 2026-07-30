@@ -108,11 +108,11 @@ async fn diagnostics_returns_empty_for_valid_code() {
 }
 
 #[tokio::test]
-async fn lsp_status_ready() {
+async fn lsp_status_unavailable() {
     let engine = FileBasedPerceptionEngine::with_cwd();
     use alfred_perception::LspStatus;
-    // tree-sitter 提供语法诊断，lsp_status 为 Ready
-    assert_eq!(engine.lsp_status(), LspStatus::Ready);
+    // tree-sitter 提供语法诊断，但完整 LSP 未实现
+    assert_eq!(engine.lsp_status(), LspStatus::Unavailable);
 }
 
 #[tokio::test]

@@ -43,12 +43,22 @@
 
 ### 1.5 已知违规清单（需修复）
 
-参见 `docs/CROSS_ANALYSIS_REPORT.md` 第一节。核心违规：
-- `crates/alfred-core/src/` 中 7 个 Noop 结构体——所有方法返回空值，静默跳过逻辑
-- `crates/alfred-cli/src/headless.rs` 中 `HeadlessSess`——`append_message` 返回 `Ok(0)`、`active_messages` 返回 `Ok(vec![])`，会话历史完全丢失
-- `crates/alfred-server/src/engine.rs` 中 `ProdSess`——同上
-- `crates/alfred-swarm/src/agent.rs` 中 `BaseAgent::run()`——用 `fs.write` 占位，不调用 LLM
-- `crates/alfred-core/src/model.rs` 中 `LlmPrejudge`——硬编码返回 `Complexity::Moderate`
+> **最新状态见 `docs/audit/ALFRED_INTEGRATED_AUDIT_v7.md` §3**。历史 issue 已归档至 `issues/archive-G-series/` 与 `issues/archive-P-series/`。
+
+以下违规已修复（勿回退）：
+- ~~`Capabilities::minimal()` 填充 7 个 Noop~~ → 已改为 `Capabilities::builder()` 强制注入（G-01）
+- ~~CLI/server 用 Noop perception/verification~~ → 已装配真实引擎（G-21/G-22）
+- ~~SSE 事件缺生命周期变体~~ → 已补充完整（G-03）
+- ~~多租户硬编码 `"default"`~~ → tenant_id 已贯通（G-15）
+- ~~AgentTool 未注册~~ → 已注册（G-04）
+
+当前仍需修复的高优先级项（E/D/T 系列，详见 v7 审计）：
+- **E-01**：`agent_loop.rs` 权限 scope 全硬编码 `Exec`（应为 Read/Write/Net/Mcp 按工具分类）
+- **E-03**：Plan 模式空壳——`PlanGateTool` 设模式但 `agent_loop` 不读取（无工具过滤/提示注入）
+- **E-05**：`NullUsageSink` 硬编码——成本预算 fuse 永不触发
+- **E-04**：`NetworkFailure` 误判为 context overflow（应 match `ContextOverflow` 变体）
+- **D 系列**：`StdioMcpRegistry`/`SqliteMemoryEngine`/`SqliteSessionStore`/`DefaultConfigEngine`/`PluginLoader`/`WebSearchTool`/`WebFetchTool`/`SkillTool` 实装但未接入 CLI/server 生产路径
+- **T 系列**：`BaseAgent::run`/`decompose_goal`/`LlmPrejudge` 为 `todo!()`
 
 ---
 
@@ -129,7 +139,7 @@ data: <EventEnvelope JSON>
 
 ### 4.2 必须的事件变体
 
-AgentEvent 必须包含以下生命周期事件（当前缺失，需补充）：
+AgentEvent 包含以下生命周期事件（已实装）：
 
 - `LoopStarted` — AgentLoop 启动
 - `LoopEnded` — AgentLoop 结束

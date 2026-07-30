@@ -1,39 +1,28 @@
-# alfred 黑盒测试 + Benchmark 套件
+# alfred 测试套件
 
-四层测试体系（对标 metacodes L1-L4 + cc 集成测试），外加 benchmark 评分层。
+四层测试体系（对标 metacodes L1-L4 + cc 集成测试）。
 
-| 层 | 目录 | 命令 | 时长 | 说明 |
-|---|---|---|---|---|
-| L1 单元 | 各 crate `src/**/*.rs` 内 `#[cfg(test)]` | `cargo test --workspace` | < 15s | 290+ 测试，覆盖核心逻辑 |
-| L2 集成 | 各 crate `tests/*.rs` | `cargo test --workspace` | < 15s | 跨模块集成（perception/sandbox/verification/server） |
-| L3 黑盒 | `tests/blackbox/*.rs` | `cargo test --test blackbox` | < 30s | 端到端：SDK 构建→引擎启动→工具执行→记忆→验证 |
-| L4 Benchmark | `tests/bench/` | `cargo bench` | 可选 | 性能评分：感知/记忆/沙箱/编排 vs metacodes/pi |
-
-## 评分维度（vs metacodes / pi）
-
-| 维度 | 权重 | alfred | metacodes | pi | 说明 |
-|---|---|---|---|---|---|
-| 编译时间 | 10% | ?s | ?s | ?s | `cargo build --release` / `zig build -Doptimize=ReleaseFast` |
-| 测试数量 | 10% | 290+ | 220+ | N/A | 纯数量对比 |
-| 测试覆盖 | 15% | ?% | ?% | N/A | 核心路径覆盖率 |
-| Agent Loop 延迟 | 15% | ?ms | ?ms | ?ms | 单 turn 状态机推进延迟 |
-| 感知延迟 | 10% | ?ms | ?ms | N/A | 符号提取/AST/callgraph |
-| 记忆延迟 | 10% | ?ms | ?ms | N/A | recall/store/upsert |
-| 沙箱延迟 | 5% | ?ms | ?ms | N/A | 危险模式检测 |
-| 工具执行 | 10% | ?ms | ?ms | ?ms | Bash/Read/Write/Edit 并行 |
-| 系统提示词 | 5% | 8 section | 8 section | N/A | cc/metacodes 一致性 |
-| 事件溯源 | 5% | ✅ | ✅ | ❌ | EventSink + replay |
-| 记忆持久化 | 5% | SQLite WAL | bincode+json | JSONL | 崩溃恢复 |
+| 层 | 目录 | 命令 | 说明 |
+|---|---|---|---|
+| L1 单元 | 各 crate `src/**/*.rs` 内 `#[cfg(test)]` | `cargo test --workspace` | 核心逻辑（~290 测试函数） |
+| L2 集成 | 各 crate `tests/*.rs` + `tests/*.rs` | `cargo test --workspace` | 跨模块集成 |
+| L3 黑盒 | `benches/eval/tests/*.rs` | `cargo test -p alfred-eval` | 端到端：子进程 `alfred -p` + reqwest SSE + 文件系统断言（不依赖任何 `alfred-*` crate） |
+| L4 真实 LLM | `tests/real_llm_blackbox_tests.rs` + `tests/evaluation_suite_tests.rs` | 需 `ANTHROPIC_API_KEY` | 真实 LLM 端到端验证 |
 
 ## 运行
 
 ```bash
-# 全量测试（L1+L2+L3）
+# 全量测试（L1+L2）
 cargo test --workspace
 
 # 仅黑盒测试（L3）
-cargo test --test blackbox
+cargo test -p alfred-eval
 
-# Benchmark（L4）
-cargo bench
+# 真实 LLM 测试（L4，需 API key）
+ANTHROPIC_API_KEY=sk-... cargo test --test real_llm_blackbox_tests
+ANTHROPIC_API_KEY=sk-... cargo test --test evaluation_suite_tests
 ```
+
+## 黑盒测试铁律
+
+详见 `CLAUDE.md` §2。核心：`benches/eval/Cargo.toml` 的 `[dependencies]` 不允许出现任何 `alfred-*` crate。
