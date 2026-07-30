@@ -218,20 +218,8 @@ async fn main() -> anyhow::Result<()> {
             } else if let Some(_prompt) = &args.prompt {
                 alfred_cli::run_headless(&args).await?;
             } else {
-                // 无参数 → 打印 help
-                println!("alfred — High-performance Rust Agent SDK");
-                println!();
-                println!("Usage:");
-                println!("  alfred -p \"prompt\"       Run headless mode");
-                println!("  alfred run \"prompt\"      Run headless mode (subcommand)");
-                println!("  alfred serve --port 8080  Start HTTP server");
-                println!("  alfred sessions           List sessions");
-                println!("  alfred extensions list    List extensions");
-                println!();
-                println!("Options:");
-                println!("  -v, --verbose             Verbose logging");
-                println!("  -m, --model <model>       Specify model");
-                println!("  --cwd <dir>               Working directory");
+                // 无参数 → 启动 TUI 交互模式
+                run_tui(&args).await?;
             }
         }
     }
@@ -286,4 +274,133 @@ async fn run_server(port: u16) -> anyhow::Result<()> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+/// 启动 TUI 交互模式
+async fn run_tui(args: &alfred_cli::CliArgs) -> anyhow::Result<()> {
+    tracing::info!("starting TUI mode");
+
+    use std::sync::Arc;
+    use alfred_core::{
+        ToolRegistry, PromptRegistry, register_default_sections,
+        ModelCatalog, ModelRouter,
+    };
+    use alfred_proto::{
+        ModelDesc, ModelTier, ModelCaps, Pricing, ThinkingSpec,
+        ThinkingFormat, ThinkingLevel, ThinkingLevelMap, RouterConfig,
+        ComplexityRouting, ComplexityAssessor, SubagentModelPolicy,
+    };
+    use alfred_core::LoopOptions;
+
+    // 加载 LLM 配置
+    let llm_config = alfred_cli::headless::load_llm_config();
+    let model_name = args.model.clone()
+        .or_else(|| llm_config.as_ref().map(|c| c.model.clone()))
+        .unwrap_or_else(|| "claude-sonnet-4-20250514".to_string());
+
+    // 构建 provider
+    let provider: Arc<dyn alfred_core::Provider> = if let Some(cfg) = &llm_config {
+        let token = alfred_cli::headless::load_token(cfg);
+        let p = if cfg.auth_mode == "bearer" {
+            alfred_infra::AnthropicProvider::with_bearer_auth(&cfg.base_url)
+        } else {
+            alfred_infra::AnthropicProvider::with_base_url(&cfg.base_url)
+        };
+        let p = if let Some(pid) = &cfg.profile_id { p.with_profile_id(pid) } else { p };
+        // 注入 credential 到 loop_opts（通过 args 携带）
+        let _ = token;
+        Arc::new(p)
+    } else {
+        Arc::new(
+            alfred_infra::AnthropicProvider::from_env()
+                .unwrap_or_else(|| alfred_infra::AnthropicProvider::new())
+        )
+    };
+
+    // 工具注册
+    let tools = Arc::new(ToolRegistry::new());
+    {
+        use alfred_tools::*;
+        tools.register("Read", Arc::new(ReadTool::new()));
+        tools.register("Write", Arc::new(WriteTool::new()));
+        tools.register("Edit", Arc::new(EditTool::new()));
+        tools.register("Glob", Arc::new(GlobTool::new()));
+        tools.register("Grep", Arc::new(GrepTool::new()));
+        tools.register("Bash", Arc::new(BashTool::new()));
+        tools.register("Task", Arc::new(TaskTool::new()));
+        tools.register("MemoryStore", Arc::new(MemoryStoreTool::new()));
+        tools.register("AskUser", Arc::new(AskUserTool::new()));
+        tools.register("WebSearch", Arc::new(WebSearchTool::new()));
+        tools.register("WebFetch", Arc::new(WebFetchTool::new()));
+        tools.register("Skill", Arc::new(SkillTool::new()));
+        tools.register("PlanGate", Arc::new(PlanGateTool::new()));
+    }
+
+    // Prompt registry
+    let prompts = Arc::new({
+        let reg = PromptRegistry::new();
+        register_default_sections(&reg);
+        reg
+    });
+
+    // Model catalog + router
+    let catalog = Arc::new(ModelCatalog::new());
+    catalog.register(ModelDesc {
+        id: model_name.clone(), provider: "anthropic".to_string(),
+        display_name: model_name.clone(), tier: ModelTier::Standard,
+        context_window: 200000, max_output_tokens: 16384,
+        pricing: Pricing { input_per_mtok: 3.0, output_per_mtok: 15.0, cache_write_per_mtok: 3.75, cache_read_per_mtok: 0.3 },
+        caps: ModelCaps { supports_vision: true, supports_tool_use: true, supports_cache_control: true, supports_parallel_tool_use: true, supports_thinking: false, supports_json_mode: false },
+        thinking: ThinkingSpec { format: ThinkingFormat::None, level_map: ThinkingLevelMap::default(), default_level: ThinkingLevel::Off },
+        aliases: vec![],
+    });
+    let router = Arc::new(ModelRouter::new(catalog, RouterConfig {
+        default_model: model_name.clone(),
+        fallback_model: None,
+        task_routing: std::collections::HashMap::new(),
+        complexity_routing: ComplexityRouting { enabled: false, assessor: ComplexityAssessor::Heuristic, rules: vec![] },
+        subagent_model: SubagentModelPolicy::Inherit,
+    }));
+
+    // AgentTool
+    {
+        use alfred_tools::AgentTool;
+        let agent_tool = AgentTool::new_with_deps(
+            provider.clone(),
+            router.clone(),
+            prompts.clone(),
+            tools.clone(),
+        );
+        tools.register("Agent", Arc::new(agent_tool));
+    }
+
+    // Capabilities — 复用 headless 的构建逻辑
+    let (steer_tx_t, steer_rx_t) = tokio::sync::mpsc::channel::<alfred_core::injection::SteerRequest>(16);
+    let (fu_tx_t, fu_rx_t) = tokio::sync::mpsc::channel::<String>(16);
+    let (nt_tx_t, nt_rx_t) = tokio::sync::mpsc::channel::<String>(16);
+    let _ = (steer_tx_t, fu_tx_t, nt_tx_t);
+    let caps = alfred_cli::headless::build_headless_caps(
+        steer_rx_t, fu_rx_t, nt_rx_t,
+        tokio_util::sync::CancellationToken::new(),
+    );
+
+    // LoopOptions
+    let mut opts = LoopOptions::with_defaults();
+    opts.model = Some(model_name.clone());
+    if let Some(cfg) = &llm_config {
+        opts.credential = alfred_cli::headless::load_token(cfg)
+            .map(|token| alfred_proto::Credential::OAuth { token, refresh_token: None })
+            .unwrap_or(alfred_proto::Credential::None);
+    }
+
+    // 启动 TUI
+    alfred_cli::tui::run_tui(
+        provider,
+        tools,
+        router,
+        prompts,
+        caps,
+        opts,
+        &model_name,
+    ).await
 }

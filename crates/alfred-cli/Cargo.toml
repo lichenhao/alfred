@@ -37,6 +37,8 @@ tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
 toml = "0.8"
 dashmap = { workspace = true }
+ratatui = { version = "0.28", default-features = false, features = ["crossterm"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
 
 [dev-dependencies]
 

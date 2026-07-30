@@ -252,7 +252,7 @@ impl UiSink for StdoutUiSink {
 }
 
 /// Build caps for headless mode — 使用真实实现
-fn build_headless_caps(
+pub fn build_headless_caps(
     steer_rx: tokio::sync::mpsc::Receiver<alfred_core::injection::SteerRequest>,
     fu_rx: tokio::sync::mpsc::Receiver<String>,
     nt_rx: tokio::sync::mpsc::Receiver<String>,
