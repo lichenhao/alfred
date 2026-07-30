@@ -1,6 +1,6 @@
 # 文档归档索引
 
-> **归档日期**：2026-07-30
+> **归档日期**：2026-07-30（v9 更新）
 > **目的**：清理过时文档，保留最新最正确的设计与审计文档。归档文件仅作历史追溯用，不作为当前事实来源。
 > **当前事实来源**：见本目录树的"活动文档"清单。
 
@@ -14,9 +14,9 @@
 - `CLAUDE.md` — 项目强制规约（禁止伪实现、黑盒测试铁律、事件规范、编译约束、代码风格）
 
 ### 审计与对比（当前事实来源）
-- `docs/audit/ALFRED_AUDIT.md` — **最新审查报告**（唯一权威问题追踪，基于 HEAD `4e3d70b`；E 全清 + D 4/7 + T 0/3）。CLAUDE.md §1.5 引用此文档。
+- `docs/audit/ALFRED_AUDIT.md` — **最新审查报告**（唯一权威问题追踪，基于 HEAD `7afeb23`；v9：D 全清 + T-01/02 实现 + T-03/L-01/E-07 残留）。CLAUDE.md §1.5 引用此文档。
 - `docs/audit/AGENT_PRODUCT_COMPARISON.md` — 五项目设计对比（metacodes/forgecode/pi/claude-code，13 大类 80+ 子项）
-- `docs/audit/AGENT_KERNEL_COMPARISON.md` — v6 内核对比 + 谎言检测（L 系列）+ §10 跨项目深度能力嗅探（30+ 项）。历史溯源参考。
+- `docs/audit/AGENT_KERNEL_COMPARISON.md` — v6 内核对比 + 谎言检测 + §10 跨项目深度能力嗅探（30+ 项）。历史溯源参考。
 - `docs/audit/README.md` — audit 目录索引 + 问题编号体系说明
 
 ### 参考资料索引
@@ -60,9 +60,10 @@
 
 19 个 issue（G-01~G-19）+ GAP_ANALYSIS。状态：
 - **已修复**：G-01（Noop 结构体）、G-02（会话空壳）、G-03（SSE 事件）、G-04（假工具）、G-07（双熔断器）、G-08（并发安全）、G-09（injection panic）、G-15（多租户）、G-17（黑盒覆盖）、G-18（UI 交互）、G-19（KG 协同）
-- **仍存在（已重新编号到 v7）**：G-05（MCP）→D-01、G-06（Swarm）→T-01、G-10（Skill）→D-07、G-11（compact）→部分修复、G-12（LlmPrejudge）→T-03、G-13（感知）→E-06、G-14（记忆接入）→已修复但 Sqlite 持久化→D-05、G-16（错误恢复）→部分修复
+- **v9 已修复**：G-05（MCP→D-01）、G-06（Swarm→T-01/T-02 BaseAgent::run + decompose_goal 已实现）、G-10（Skill→D-07）、G-14（记忆→D-05 SqliteMemoryEngine）、G-16（错误恢复→E-04 + E-07 部分）
+- **v9 仍存在**：G-11（compact）→部分修复；G-12（LlmPrejudge→T-03 灰区违规）；G-13（感知→E-06 LSP 诚实回退，但完整 LSP 未实现）
 
-> **当前问题追踪**：以 `docs/audit/ALFRED_AUDIT.md` §3 + §7 的残留问题清单为准。
+> **当前问题追踪**：以 `docs/audit/ALFRED_AUDIT.md` §8 的残留问题清单为准（E-07 / T-03 / L-01 / N-01 / N-04）。
 
 ---
 

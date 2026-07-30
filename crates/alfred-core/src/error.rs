@@ -53,10 +53,10 @@ impl Default for AccumulatingUsageSink {
 
 impl UsageSink for AccumulatingUsageSink {
     fn report(&self, usage: alfred_proto::Usage) {
-        self.input_tokens.fetch_add(usage.input_tokens as u64, Ordering::Relaxed);
-        self.output_tokens.fetch_add(usage.output_tokens as u64, Ordering::Relaxed);
-        self.cache_read_tokens.fetch_add(usage.cache_read_tokens as u64, Ordering::Relaxed);
-        self.cache_write_tokens.fetch_add(usage.cache_write_tokens as u64, Ordering::Relaxed);
+        self.input_tokens.fetch_add(usage.input_tokens, Ordering::Relaxed);
+        self.output_tokens.fetch_add(usage.output_tokens, Ordering::Relaxed);
+        self.cache_read_tokens.fetch_add(usage.cache_read_tokens, Ordering::Relaxed);
+        self.cache_write_tokens.fetch_add(usage.cache_write_tokens, Ordering::Relaxed);
         self.cost_usd.fetch_add((usage.cost_usd * 1_000_000.0) as u64, Ordering::Relaxed);
     }
 }

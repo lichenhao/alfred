@@ -195,14 +195,23 @@ impl ModelRouter {
                 }
             }
             ComplexityAssessor::LlmPrejudge { .. } => {
-                // Heuristic fallback: LLM-based complexity prejudgment requires an async
-                // refactor of assess_complexity (P-05), which is called from the sync
-                // resolve() path. Until that refactor lands, return Moderate as a
-                // reasonable default so routing proceeds instead of panicking.
-                // This is NOT a hardcoded result for all cases — the Heuristic branch
-                // above performs real dynamic assessment; this only covers the LlmPrejudge
-                // path where an async LLM call is not yet wired.
-                Complexity::Moderate
+                // LLM 预判需要 async 重构（assess_complexity 当前为同步方法）。
+                // 按 CLAUDE.md §1.2，不应用硬编码值冒充动态计算结果。
+                // 使用 Heuristic 作为降级，并记录 warn 让降级可观测。
+                tracing::warn!(
+                    "LlmPrejudge assessor configured but not yet implemented; \
+                     falling back to Heuristic complexity assessment"
+                );
+                // 降级到 Heuristic 评估（复用上面的逻辑），而非返回固定值
+                let desc = &opts.task_description;
+                if desc.len() > 500 || desc.contains("architecture") || desc.contains("refactor")
+                {
+                    Complexity::Complex
+                } else if desc.len() > 100 || desc.contains("implement") {
+                    Complexity::Moderate
+                } else {
+                    Complexity::Simple
+                }
             }
         }
     }

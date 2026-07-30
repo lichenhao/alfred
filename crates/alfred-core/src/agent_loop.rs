@@ -39,7 +39,7 @@ pub type AgentStream =
 pub struct AgentLoop;
 
 impl AgentLoop {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "AgentLoop::run 接受全部依赖注入参数")]
     pub fn run(
         sess: Arc<RwLock<Session>>,
         provider: Arc<dyn Provider>,
@@ -53,7 +53,7 @@ impl AgentLoop {
     }
 
     /// 带 PromptRegistry 的 run（system_prompt 唯一权威入口）
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "run_with_prompts 接受全部依赖注入参数")]
     pub fn run_with_prompts(
         sess: Arc<RwLock<Session>>,
         provider: Arc<dyn Provider>,
@@ -262,39 +262,37 @@ impl LoopEngine {
             if matches!(stop_action, StopAction::Done) {
                 // ── [POST-RUN] FollowUp ──
                 // drain follow_up queue：如果有待处理 follow_up，启动新 run
-                loop {
-                    let follow_up_msg = {
-                        let mut sess_guard = self.sess.write();
-                        sess_guard.injection.follow_up.try_recv().ok()
-                    };
-                    match follow_up_msg {
-                        Some(text) => {
-                            // 追加 user 消息，启动新 run
-                            {
-                                let mut sess_guard = self.sess.write();
-                                sess_guard.conversation.append(Message {
-                                    role: Role::User,
-                                    content: vec![ContentBlock::Text(text.clone())],
-                                    interrupted: false,
-                                    metadata: None,
-                                });
-                                sess_guard.updated_at = chrono::Utc::now();
-                            }
-                            let _ = self.emit(AgentEvent::FollowUpStarted {
-                                text: text.clone(),
+                let follow_up_msg = {
+                    let mut sess_guard = self.sess.write();
+                    sess_guard.injection.follow_up.try_recv().ok()
+                };
+                match follow_up_msg {
+                    Some(text) => {
+                        // 追加 user 消息，启动新 run
+                        {
+                            let mut sess_guard = self.sess.write();
+                            sess_guard.conversation.append(Message {
+                                role: Role::User,
+                                content: vec![ContentBlock::Text(text.clone())],
+                                interrupted: false,
+                                metadata: None,
                             });
-                            tracing::info!(trace_id = %self.trace_id, text = %text, "follow_up started");
-                            // 重置 per-run 计数器，进入新 run
-                            self.iteration = 0;
-                            self.fuse_max_iter.reset();
-                            self.fuse_zero_gain.reset();
-                            // 继续外层 run loop
-                            continue 'outer;
+                            sess_guard.updated_at = chrono::Utc::now();
                         }
-                        None => {
-                            tracing::info!(trace_id = %self.trace_id, "loop done (no follow_up)");
-                            break 'outer;
-                        }
+                        let _ = self.emit(AgentEvent::FollowUpStarted {
+                            text: text.clone(),
+                        });
+                        tracing::info!(trace_id = %self.trace_id, text = %text, "follow_up started");
+                        // 重置 per-run 计数器，进入新 run
+                        self.iteration = 0;
+                        self.fuse_max_iter.reset();
+                        self.fuse_zero_gain.reset();
+                        // 继续外层 run loop
+                        continue 'outer;
+                    }
+                    None => {
+                        tracing::info!(trace_id = %self.trace_id, "loop done (no follow_up)");
+                        break 'outer;
                     }
                 }
             }

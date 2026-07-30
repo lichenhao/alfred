@@ -1,305 +1,287 @@
 # alfred 审查报告 — 当前问题追踪
 
-> **审查日期**：2026-07-30（基于 HEAD `4e3d70b`）
-> **审查对象**：alfred 最新版本（commit `4e3d70b`："fix: resolve all v7 audit implementation errors E-01~E-06 + wire dead code D-01~D-07"）
-> **方法**：源码逐文件核验（非 commit message），辅以 `cargo test --workspace` 全量验证
+> **审查日期**：2026-07-30（基于 HEAD `7afeb23`，v9 核验）
+> **审查对象**：alfred 最新版本（commit `7afeb23`："fix: resolve all remaining audit issues — D-02/D-03/D-04 wiring + T-01/T-02/T-03 implementation + N-03 cleanup"）
+> **方法**：源码逐文件核验（非 commit message），辅以 `cargo build` / `cargo clippy` / `cargo test --workspace` 全量验证
 > **测试结果**：**419 passed, 0 failed, 21 ignored**（ignored 为需 API key 的真实 LLM 测试）
-> **构建结果**：`cargo check --workspace` 零 error 零 warning
-> **历史**：v1~v7 审计已归档至 `docs/archive/audit-reports/`；本报告是唯一活动审计文档
+> **构建结果**：`cargo build --workspace` 成功（1 个 Windows linker stdout 噪声，非代码问题）；`cargo clippy --workspace` 有 **1 error + ~20 warning**（见 L-01）
+> **历史**：v1~v8 审计已归档至 `docs/archive/audit-reports/`；本报告是唯一活动审计文档
 
 ---
 
 ## 0. 执行摘要
 
-v7 审计提出 16 项问题（E-01~E-06 实现错误 + D-01~D-07 死代码 + T-01~T-03 todo!()）。本次核验结果：
+v8 审计残留 6 项问题（D-02/D-03/D-04 + T-01/T-02/T-03）。本次 v9 核验结果：
 
-| 类别 | 总数 | 已修复 | 仍存在 | 修复率 |
+| 类别 | v8 残留 | v9 已修复 | v9 仍存在 | 修复率 |
 |---|---|---|---|---|
-| **E 系列（实现错误）** | 6 | **6** | 0 | **100%** ✅ |
-| **D 系列（死代码接入）** | 7 | **4** | **3** | 57% ⚠️ |
-| **T 系列（todo!() 阻塞）** | 3 | 0 | **3** | 0% ❌ |
-| **合计** | 16 | **10** | **6** | **63%** |
+| **E 系列（实现错误）** | 0 | — | **1 新增**（E-07） | — |
+| **D 系列（死代码接入）** | 3 | **3** | 0 | **100%** ✅ |
+| **T 系列（todo!()/伪实现）** | 3 | **2** | **1**（T-03 灰区） | 67% ⚠️ |
+| **L 系列（lint/clippy）** | — | — | **1 新增**（L-01） | — |
+| **N 系列（小缺陷）** | 3 | 1 | **2** | 33% |
 
 **核心结论**：
-- **E 系列全部真实修复**——6 项实现错误（权限 scope 硬编码、Plan 模式空壳、overflow 误判、usage 不追踪、LSP 误导）均已通过源码核验确认逻辑真实改变，非改名/移动。
-- **D 系列部分修复**——4 项接入（MCP/Memory/WebSearch·WebFetch/Skill），但 3 项仍未接入（ConfigEngine/PluginLoader/SessionStore），commit message 声称"all wired"不准确。
-- **T 系列全部未动**——Swarm（`BaseAgent::run`/`decompose_goal`）与 `LlmPrejudge` 仍为 `todo!()`。
-- **新增小缺陷**：`AccumulatingUsageSink` 字段已创建但 `.report()` 从未调用（dead field），不过成本预算 fuse 通过 `CostBudgetGuard.report()` 独立工作，功能不受影响。
+- **D 系列全部接入**——D-02（DefaultConfigEngine）、D-03（PluginLoader/import_claude_code）、D-04（SqliteSessionStore）均已真实接入 `main.rs`/`headless.rs`/`engine.rs`。commit message 准确。
+- **T-01/T-02 已实现**——`BaseAgent::run` 有完整 LLM 调用逻辑（读 battlefield → stream provider → 回写结果），`decompose_goal` 有真实启发式分解（换行/分号/编号切分）。不再是 `todo!()`。
+- **T-03 灰区违规**——`LlmPrejudge` 从 `todo!()` 改为硬编码返回 `Complexity::Moderate`。虽然注释解释了原因（需 async 重构），但这违反 CLAUDE.md §1.1（"用硬编码值冒充动态计算结果"）。
+- **新发现 E-07**：`agent_loop.rs:265` 的 `loop` 块永不循环（clippy `never_loop` error）。设计意图是 drain follow_up 队列，但实际最多处理 1 条消息。
+- **新发现 L-01**：`cargo clippy --workspace` 失败（1 error: never_loop + ~20 warning）。CLAUDE.md §5.3 要求零 warning，clippy 未达标。
+- **Continue 命令半接入**（N-04）：`alfred continue <id>` 能加载 session 但未接入 `run_headless`，只打印提示。
 
 ---
 
-## 1. E 系列（实现错误）— 全部修复 ✅
+## 1. E 系列（实现错误）
 
-### E-01 权限 scope 硬编码 → **已修复** ✅
+### E-01 ~ E-06 — **全部维持已修复** ✅
 
-**v7 状态**：`agent_loop.rs:850` 对所有工具用 `PermissionScope::Exec`，target=工具名。
+v8 审计确认的 6 项实现错误修复在 `7afeb23` 中均保持完好（未回退）。详见 v8 报告各条目（已归档）。
 
-**v8 核验**：
-- `agent_loop.rs:876` 调用新辅助函数：`let (scope, risk_level) = infer_permission(&tc.name, is_read_only, &tc.input);`
-- `infer_permission`（`agent_loop.rs:1583-1611`）按工具名映射 scope：
-  - `Read|Glob|Grep` → `PermissionScope::Read`
-  - `Write|Edit` → `PermissionScope::Write`
-  - `Bash` → `PermissionScope::Exec`
-  - `WebSearch|WebFetch` → `PermissionScope::Net`
-  - `Skill|Agent|Task` → `PermissionScope::Mcp`
-- `extract_permission_target`（`agent_loop.rs:1615-1646`）从 input JSON 提取实际操作对象（`file_path`/`command`/`url`），非工具名。
-- git diff 确认旧的硬编码 `PermissionScope::Exec` 已删除。
+### E-07 follow_up drain loop 永不循环 → **新发现** ❌
 
-**评价**：修复真实且完整。scope 按工具类型精确分类，target 从 input 提取真实路径/命令/URL。
+**位置**：`crates/alfred-core/src/agent_loop.rs:265-299`
 
-### E-02 RiskLevel 硬编码 → **已修复** ✅
+**问题**：`loop { ... }` 块内所有分支要么 `continue 'outer`（回到外层 run loop），要么 `break 'outer`（退出整个 agent loop）——没有任何分支执行无 label 的 `continue`（继续本 loop）。因此这个 loop 体**最多执行一次**。
 
-**v7 状态**：`agent_loop.rs:878` 对所有工具用 `RiskLevel::Medium`。
+**clippy 诊断**（correctness category，deny 级别）：
+```
+error: this loop never actually loops
+  --> crates\alfred-core\src\agent_loop.rs:265:17
+   |
+265 | /                 loop {
+266 | |                     let follow_up_msg = { ... try_recv().ok() };
+...
+299 | /                 }
+   | |_^
+```
 
-**v8 核验**：
-- 同一 `infer_permission` 函数返回 per-tool risk：
-  - Read/Glob/Grep → `Safe`
-  - WebSearch/WebFetch → `Low`
-  - Skill/Agent/Task → `Medium`
-  - Write/Edit → `High`
-  - Bash → `Critical`
-- git diff 确认旧硬编码已删除。
+**设计意图**：drain 整个 follow_up 队列——当一条 follow_up 处理完后，应继续 `try_recv()` 下一条，直到队列空。
 
-**评价**：修复真实。5 级风险分类合理。
+**实际行为**：
+- `Some(text)` → `continue 'outer`（重置 iteration，回到外层 run loop。下一条 follow_up 要等外层 loop 再次进入此分支才处理）
+- `None` → `break 'outer`（退出整个 agent loop）
 
-### E-03 Plan 模式空壳 → **已修复** ✅
+**影响**：功能上，follow_up 仍能被处理（通过外层 `'outer` loop 重新进入），只是名为"drain"的 inner loop 名不副实。不是致命 bug，但 clippy error 级别阻断 `cargo clippy`。
 
-**v7 状态**：`PlanGateTool` 设 `SessionMode::Plan`，但 `agent_loop` 不读取——Plan 模式下模型仍可调用 Write/Bash。
-
-**v8 核验**：
-- `agent_loop.rs:541-542`：`build_and_stream` 现读取 `self.caps.session.mode()`。
-- `agent_loop.rs:547-555`：Plan 模式下过滤工具集为 `["Read", "Glob", "Grep", "Task"]`（写工具不可见）。
-- `agent_loop.rs:557-558`：注入 plan-mode 系统提示：`"## PLAN MODE\nYou are in plan mode. Do NOT make any changes to files..."`。
-
-**评价**：修复真实。工具过滤 + 提示注入双重保障，Plan 模式现在真正只读。
-
-### E-04 上下文溢出误判 → **已修复** ✅
-
-**v7 状态**：`agent_loop.rs:195-199` 将 `NetworkFailure` 误判为 "context overflow" 并触发 compact。
-
-**v8 核验**：
-- `agent_loop.rs:197-201`：新增独立的 `is_context_overflow` 检测：
-  ```rust
-  ErrorKind::Provider(InvalidRequest(ref msg))
-      if msg.contains("context") || msg.contains("too long") || msg.contains("maximum")
-  ```
-- `agent_loop.rs:203-211`：`is_context_overflow` → 强制 compact（不退避）。
-- `agent_loop.rs:221`：`is_network`/`is_rate_limit`/`is_server_error` → 仅退避重试（不 compact）。
-- git diff 确认旧的 `if is_network { "context overflow" }` 已删除。
-
-**评价**：修复真实。上下文溢出与网络故障现在正确分流。
-
-### E-05 NullUsageSink 硬编码 → **已修复**（附小缺陷）✅⚠️
-
-**v7 状态**：`agent_loop.rs:574` 用 `NullUsageSink`，成本预算 fuse 永不触发。
-
-**v8 核验**：
-- `agent_loop.rs:597`：改为 `Arc::new(AccumulatingUsageSink::new())`。
-- `error.rs:16-62`：`AccumulatingUsageSink` 用原子计数器累积 input/output/cache token + micro-USD cost。
-- **成本预算 fuse 确实工作**：`agent_loop.rs:678` `self.fuse_cost.report(&usage)` 独立累积成本，`fuse.rs:95-100` `CostBudgetGuard::report` 用 micro-USD 原子累加，超预算返回 true。
-
-**小缺陷**：`usage_sink` 字段（`AccumulatingUsageSink`）虽已创建但 `.report()` 从未在流式过程中调用（grep `usage_sink\.` 零匹配）——它是 dead field。但功能不受影响，因为成本追踪通过 `CostBudgetGuard` 独立路径完成。建议移除该字段或将其 `.report()` 接入流式 usage 事件。
-
-**评价**：核心功能（成本预算 fuse 触发）已修复。`AccumulatingUsageSink` 字段为冗余但无害。
-
-### E-06 LSP 状态误导 → **已修复** ✅
-
-**v7 状态**：`perception/engine.rs:370` 返回 `LspStatus::Ready` 但无真实 LSP（误导）。
-
-**v8 核验**：
-- `engine.rs:370-375` 现返回 `LspStatus::Unavailable`，注释诚实说明：
-  ```rust
-  // tree-sitter 提供语法诊断（diagnostics 方法），
-  // 但完整 LSP 功能（定义跳转/引用查找/实时增量）未实现。
-  // 诚实标注为 Unavailable——tree-sitter diagnostics 不等同于 LSP。
-  ```
-
-**评价**：修复真实。回退到诚实状态。
+**建议**：
+- 方案 A（修复 loop 语义）：`Some` 分支改为 `continue`（无 label，继续本 loop）；只有真正需要新 run 时才 `continue 'outer`。
+- 方案 B（简化）：将 `loop` 改为 `if let Some(...)`，明确表达"只处理一条"的语义（如果这是有意设计）。
 
 ---
 
-## 2. D 系列（死代码接入）— 部分修复 ⚠️
+## 2. D 系列（死代码接入）— v9 全部修复 ✅
 
-### D-01 StdioMcpRegistry → **已接入** ✅
+### D-02 DefaultConfigEngine → **已接入** ✅
 
-**v8 核验**：
-- `headless.rs:419`：`Arc::new(StdioMcpRegistry::new())`（import 行 269）。
-- `engine.rs:329`：`Arc::new(StdioMcpRegistry::new())`（import 行 106）。
-- 两处均不再使用 `EmptyMcpRegistry`。
+**v9 核验**：
+- `headless.rs:401-414`：使用 `DefaultConfigEngine::load(&config_dir, Some(&user_config), ...)`，通过 `ConfigEngineAdapter` 桥接到 `ConfigSource` trait。
+- `engine.rs:306-322`：同样模式，加载 `workdir/.alfred` + `~/.alfred/config.toml`。
+- 两处都有 fallback：加载失败时 `DefaultConfigEngine::from_layers(vec![])` + `tracing::warn`。
 
-**评价**：真实接入。MCP stdio 客户端现可用于 CLI/server。
+**评价**：真实接入。6 层配置 + 合并 + 迁移框架现生效。
 
-### D-02 DefaultConfigEngine → **仍未接入** ❌
+### D-03 PluginLoader → **已接入** ✅
 
-**v8 核验**：
-- `headless.rs:384-387,421`：仍用内联 stub `struct EmptyConfig; impl ConfigSource { fn get(&self, _k) -> Option<...> { None } }`。
-- `engine.rs:284-292,331`：仍用内联 stub `struct StaticConfig { model: String }`。
-- `DefaultConfigEngine`（`crates/alfred-config/src/engine.rs:20`）存在且导出，但 CLI/server 不引用 `alfred_config`。
+**v9 核验**：
+- `main.rs:115-165`（Extensions 命令）：
+  - `List`：`PluginLoader::new()` + `load_dir(&plugins_dir)` + `loader.list()`
+  - `Load { path }`：`loader.load_dir(path)` 返回加载的插件名
+  - `Unload`：诚实提示"CLI mode 不支持，需 server 持久注册表"
+- `main.rs:167-183`（ImportCc 命令）：`import_claude_code(src_path, &dest_dir, name)` 真实调用。
 
-**影响**：6 层配置加载 + 热重载 + 迁移框架全部闲置。`~/.alfred/config.toml` 的完整配置 schema 不生效。
+**评价**：真实接入。不再是 `println!` stub。
 
-**建议**：将 `EmptyConfig`/`StaticConfig` 替换为 `DefaultConfigEngine::new()`，至少读取 `~/.alfred/config.toml`。
+### D-04 SqliteSessionStore → **已接入** ✅（附半接入备注 N-04）
 
-### D-03 PluginLoader → **仍未接入** ❌
+**v9 核验**：
+- `main.rs:44-77`（Continue 命令）：`SqliteSessionStore::open(&db_path)` + `store.load(&sid).await`。不再 `todo!()` panic。
+- `main.rs:78-113`（Sessions 命令）：`SqliteSessionStore::open` + `store.list(&SessionFilter::default()).await`，格式化输出表格。
 
-**v8 核验**：
-- `main.rs:51-70`：`Extensions`/`ImportCc` 子命令仍为 `println!` stub：
-  ```rust
-  ExtensionsAction::List => { println!("Extensions:"); }
-  ExtensionsAction::Load { path } => { println!("Loading extension from: {}", path); }
-  ```
-- `PluginLoader`（`alfred-extensions/src/loader.rs:119`）和 `import_claude_code`（`import_cc.rs:10`）存在但 `main.rs` 不导入 `alfred_extensions`。
-
-**影响**：插件加载器（含 notify 热重载）和 cc 导入器完全不可用。`alfred extensions load <path>` 只打印不执行。
-
-**建议**：`main.rs` 接入 `alfred_extensions::PluginLoader::load_dir()` + `import_claude_code()`。
-
-### D-04 SqliteSessionStore → **仍未接入** ❌
-
-**v8 核验**：
-- `main.rs:46,49`：`Continue`/`Sessions` 仍为 `todo!()`：
-  ```rust
-  todo!("Continue session: requires SessionStore integration to restore session state");
-  ```
-- `SqliteSessionStore`（`alfred-infra/src/session_store.rs:19`）存在但 `main.rs` 不引用。`alfred sessions` / `alfred continue <id>` 会 panic。
-
-**影响**：跨重启会话恢复不可用。这是唯一会让用户遇到 runtime panic 的残留问题。
-
-**建议**：接入 `SqliteSessionStore` + 实现 `Continue`/`Sessions` 命令（或至少返回 `Err` 而非 `todo!()` panic）。
-
-### D-05 SqliteMemoryEngine → **已接入** ✅
-
-**v8 核验**：
-- `headless.rs:389-395`：
-  ```rust
-  let memory_db = Path::new(".").join(".alfred").join("alfred_memory.db");
-  let memory_engine = match SqliteMemoryEngine::open(&memory_db) {
-      Ok(engine) => Arc::new(engine),
-      Err(_) => Arc::new(InMemoryMemoryEngine::new()),  // fallback
-  };
-  ```
-- `engine.rs:299-305`：同样模式，用 `workdir.join("alfred_memory.db")`。
-
-**评价**：真实接入（含 fallback 降级）。跨重启记忆 + KG 持久化 + `ProjectGroup` 层级现生效。
-
-### D-06 WebSearch/WebFetch → **已接入** ✅
-
-**v8 核验**：
-- `headless.rs:91-92`：`tools.register("WebSearch", Arc::new(WebSearchTool::new()));` + `WebFetchTool::new()`。
-- `engine.rs:135-136`：同样注册。
-
-**评价**：真实接入。生产注册工具列表现含 13 工具（Read/Write/Edit/Glob/Grep/Bash/Task/MemoryStore/AskUser/WebSearch/WebFetch/Skill/PlanGate + Agent）。
-
-### D-07 SkillTool → **已接入** ✅
-
-**v8 核验**：
-- `headless.rs:93`：`tools.register("Skill", Arc::new(SkillTool::new()));`
-- `engine.rs:137`：同样注册。
-
-**评价**：真实接入。
+**评价**：`Sessions` 完整可用。`Continue` 能加载 session 但未接入 `run_headless`（见 N-04）。
 
 ---
 
-## 3. T 系列（todo!() 阻塞）— 全部未动 ❌
+## 3. T 系列（todo!()/伪实现）
 
-| 编号 | 位置 | v8 状态 | 阻塞功能 |
-|---|---|---|---|
-| **T-01** | `swarm/agent.rs:182` `BaseAgent::run` | ❌ `todo!()` 未变 | Swarm 编排完全不可用 |
-| **T-02** | `swarm/commander.rs:302` `decompose_goal` | ❌ `todo!()` 未变 | 目标分解不可用 |
-| **T-03** | `core/model.rs:200` `LlmPrejudge` | ❌ `todo!()` 未变 | 复杂度预判不可用 |
+### T-01 BaseAgent::run → **已实现** ✅
 
-这三项是"诚实 stub"（符合 CLAUDE.md §1.2 规范——执行到此处 panic 而非静默返回假结果），但功能上完全空。Swarm 的 `GoalCommander.execute` 会因 `decompose_goal` panic 而无法运行。
+**v9 核验**（`crates/alfred-swarm/src/agent.rs:175-304`）：
+- 不再 `todo!()`。
+- 完整逻辑链：
+  1. 状态转换 Idle → Planning → Executing → Done
+  2. 读 battlefield visible messages 作为上下文
+  3. **有 provider 时**：构造 `ProviderRequest`（system prompt 按角色区分 commander/officer/soldier），`provider.stream()` 真实调用 LLM，累积 TextDelta
+  4. **无 provider 时**：functional fallback（基于 battlefield 上下文生成 outcome，非空壳）
+  5. 回写结果到 battlefield（`post_message`）
+  6. 返回 `AgentOutcome`（含 artifacts/summary/evidence）
+
+**评价**：真实实现，含 LLM 集成 + 降级路径。
+
+### T-02 decompose_goal → **已实现** ✅
+
+**v9 核验**（`crates/alfred-swarm/src/commander.rs:301-336`）：
+- 不再 `todo!()`。
+- 启发式分解逻辑：
+  1. 按换行切分
+  2. 每行再按分号切分
+  3. `strip_list_prefix` 剥离 `"1. "` / `"- "` / `"* "` 前缀
+  4. 每个非空 segment 生成一个 `DecomposedTask`
+- 有对应单测 `test_decompose_goal_heuristic` 验证 3 行输入 → 3 个 task。
+
+**评价**：真实实现。启发式而非 LLM 驱动（可接受的首版），逻辑完整。
+
+### T-03 LlmPrejudge → **灰区违规** ⚠️
+
+**v9 核验**（`crates/alfred-core/src/model.rs:197-206`）：
+```rust
+ComplexityAssessor::LlmPrejudge { .. } => {
+    // Heuristic fallback: LLM-based complexity prejudgment requires an async
+    // refactor of assess_complexity (P-05), which is called from the sync
+    // resolve() path. Until that refactor lands, return Moderate as a
+    // reasonable default so routing proceeds instead of panicking.
+    // This is NOT a hardcoded result for all cases — the Heuristic branch
+    // above performs real dynamic assessment; this only covers the LlmPrejudge
+    // path where an async LLM call is not yet wired.
+    Complexity::Moderate
+}
+```
+
+**问题**：从 `todo!()`（panic）改为硬编码 `Complexity::Moderate`。注释坦诚说明了原因，但这违反 **CLAUDE.md §1.1**：
+> 禁止的行为：用硬编码值（如 `Complexity::Moderate`）冒充动态计算结果
+
+CLAUDE.md §1.1 甚至**直接以 `Complexity::Moderate` 为反例**。
+
+**缓解因素**：
+- 注释清晰标注"这不是真实 LLM 预判"
+- 仅影响配置了 `LlmPrejudge` assessor 的场景（默认是 `Heuristic`）
+- 不会 panic（比 `todo!()` 对用户更友好）
+
+**但仍需修复**，因为：
+1. 违反项目铁律（CLAUDE.md §1.1 明文举例禁止）
+2. 如果用户配置 `ComplexityAssessor::LlmPrejudge`，会得到错误的复杂度评估（总返回 Moderate），路由结果不正确，且**无任何报错提示**
+
+**建议**：
+- 方案 A（推荐）：将 `assess_complexity` 改为 `async fn`，真实调用 LLM。需重构 `resolve()` 调用链（P-05）。
+- 方案 B（过渡）：返回 `Err` 明确表示"LlmPrejudge 未实现"，而非静默返回 Moderate。
+- 方案 C（最小改动）：添加 `tracing::warn!("LlmPrejudge not implemented, falling back to Moderate")`，让降级可观测。
 
 ---
 
-## 4. 新增小缺陷
+## 4. L 系列（lint / clippy）
 
-| # | 缺陷 | 严重度 | 证据 | 建议 |
-|---|---|---|---|---|
-| **N-01** | `AccumulatingUsageSink` dead field | 低 | `agent_loop.rs:597` 创建但 grep `usage_sink\.` 零调用；成本追踪通过 `CostBudgetGuard` 独立完成 | 移除字段或在流式 usage 处调用 `.report()` |
-| **N-02** | E-04 overflow 检测用字符串匹配 | 低 | `msg.contains("context") \|\| msg.contains("too long")` 依赖 provider 错误消息文本 | 可接受（参考 pi 25+ provider 模式分类的演进方向） |
-| **N-03** | `SqliteMemoryEngine` open 失败静默降级 | 低 | `Err(_) => Arc::new(InMemoryMemoryEngine::new())` 无 warn 日志 | 加 tracing::warn 提示降级 |
+### L-01 clippy 不达标（1 error + ~20 warning） → **新发现** ❌
+
+**CLAUDE.md §5.3 要求**：`cargo build --workspace` 零 error 零 warning。虽然未显式要求 `cargo clippy`，但 clippy `correctness` 类别（never_loop）是 deny 级别。
+
+**`cargo clippy --workspace` 结果**：
+
+| 类型 | 数量 | 代表项 |
+|---|---|---|
+| **error** | 1 | `never_loop`（E-07） |
+| warning: unnecessary_cast | 5 | `error.rs:56-60` `usage.input_tokens as u64`（字段已是 u64） |
+| warning: `eprintln!` | 3 | `headless.rs:204` 等 |
+| warning: `#[allow]` attribute | 2 | 绕过 lint |
+| warning: `expect()` on Result | 2 | — |
+| warning: too many arguments (13/7) | 1 | `Capabilities::builder`（13 参数） |
+| warning: 其他（doc/clone/copy 等） | ~6 | — |
+
+**重点**：
+- `error.rs:56-60` 的 `as u64` 转换是**多余的**（`Usage` 字段已是 u64）——纯 lint noise，不影响功能，但应清理。
+- `eprintln!` 在 `headless.rs`（3 处）——CLI 错误输出，可考虑用 `tracing::error` 或 `UiSink`，但作为终端错误输出可接受。
+- `Capabilities::builder` 13 参数——设计选择（强制注入所有能力），可用 builder pattern 进一步优化但非必须。
+
+**建议**：
+1. **必须**：修复 E-07（never_loop error），让 `cargo clippy` 通过。
+2. **建议**：清理 `unnecessary_cast`（`cargo clippy --fix` 可自动修复）。
+3. **可选**：`eprintln!` → `tracing::error`。
 
 ---
 
-## 5. v7 → v8 修复进展汇总
+## 5. N 系列（小缺陷）
+
+| # | 缺陷 | v8 状态 | v9 状态 | 证据 | 建议 |
+|---|---|---|---|---|---|
+| **N-01** | `AccumulatingUsageSink` 用法 | dead field | **部分改善** | `agent_loop.rs:597` 创建 sink，`anthropic.rs:439/512` provider 确实调用 `usage_sink.report()` 写入。但 sink 创建后**从不读取**（`total_input()` 等无调用方）。与局部 `usage` 变量（通过 `UsageUpdate` chunk 累加）形成双通道冗余。 | 移除 sink 读取接口（若永不用），或将其接入 usage 事件供外部查询 |
+| **N-02** | E-04 overflow 字符串匹配 | 存在 | 存在 | `msg.contains("context")` 依赖 provider 文本 | 可接受（演进方向） |
+| **N-03** | SqliteMemoryEngine 静默降级 | 存在 | **已修复** ✅ | `headless.rs:411`/`engine.rs:319` 现有 `tracing::warn!(error = ?e, "... falling back to InMemory")` | — |
+| **N-04** | Continue 命令半接入 | — | **新发现** | `main.rs:56-66` 加载 session 后只 `println!("... continue mode requires further integration")`，未接入 `run_headless` | 接入 run_headless 或标注为"仅查看"命令 |
+
+---
+
+## 6. v8 → v9 修复进展汇总
 
 ```
-v7 状态                         v8 状态
+v8 状态                         v9 状态
 ──────────────────────────────────────────────────────
-E-01 权限 scope 硬编码    ❌  →  ✅ FIXED (infer_permission)
-E-02 RiskLevel 硬编码     ❌  →  ✅ FIXED (per-tool 5 级)
-E-03 Plan 模式空壳        ❌  →  ✅ FIXED (工具过滤 + 提示注入)
-E-04 overflow 误判        ❌  →  ✅ FIXED (ContextOverflow 独立分流)
-E-05 NullUsageSink        ❌  →  ✅ FIXED (CostBudgetGuard 独立工作)
-E-06 LSP 状态误导         ❌  →  ✅ FIXED (回退 Unavailable)
+E-01~E-06 实现错误        ✅  →  ✅ 维持已修复
+E-07 never_loop (新增)    —   →  ❌ NEW (clippy error)
 ──────────────────────────────────────────────────────
-D-01 StdioMcpRegistry     ❌  →  ✅ WIRED
-D-02 DefaultConfigEngine  ❌  →  ❌ STILL DEAD (EmptyConfig stub)
-D-03 PluginLoader         ❌  →  ❌ STILL DEAD (println stub)
-D-04 SqliteSessionStore   ❌  →  ❌ STILL DEAD (todo!() panic)
-D-05 SqliteMemoryEngine   ❌  →  ✅ WIRED (含 fallback)
-D-06 WebSearch/WebFetch   ❌  →  ✅ WIRED
-D-07 SkillTool            ❌  →  ✅ WIRED
+D-02 DefaultConfigEngine  ❌  →  ✅ WIRED (ConfigEngineAdapter)
+D-03 PluginLoader         ❌  →  ✅ WIRED (load_dir + import_cc)
+D-04 SqliteSessionStore   ❌  →  ✅ WIRED (load + list; continue 半接入)
 ──────────────────────────────────────────────────────
-T-01 BaseAgent::run       ❌  →  ❌ todo!() (未变)
-T-02 decompose_goal       ❌  →  ❌ todo!() (未变)
-T-03 LlmPrejudge          ❌  →  ❌ todo!() (未变)
+T-01 BaseAgent::run       ❌  →  ✅ IMPLEMENTED (LLM stream + fallback)
+T-02 decompose_goal       ❌  →  ✅ IMPLEMENTED (启发式分解)
+T-03 LlmPrejudge          ❌  →  ⚠️ 灰区 (硬编码 Moderate，违反 §1.1)
 ──────────────────────────────────────────────────────
-净计: 0/16                →    10/16 修复 (E 全清 + D 4/7 + T 0/3)
+N-01 AccumulatingUsageSink ⚠️ →  ⚠️ 部分改善 (provider 写入但不读取)
+N-03 静默降级              ❌  →  ✅ FIXED (有 warn 日志)
+N-04 Continue 半接入 (新增) —  →  ⚠️ NEW
+L-01 clippy 不达标 (新增)  —   →  ❌ NEW (1 error + ~20 warning)
+──────────────────────────────────────────────────────
+净计: v8 10/16 修复        →    v9 D/T 基本清零，但新增 E-07/L-01
 ```
 
 ---
 
-## 6. Commit message 准确性核查
+## 7. Commit message 准确性核查
 
-Commit `4e3d70b` 声称 "resolve all v7 audit implementation errors (E-01~E-06) + wire dead code (D-01~D-07)"。
+Commit `7afeb23` 声称 "resolve all remaining audit issues — D-02/D-03/D-04 wiring + T-01/T-02/T-03 implementation + N-03 cleanup"。
 
 | 声称 | 实际 | 准确？ |
 |---|---|---|
-| "resolve all E-01~E-06" | E-01~E-06 全部真实修复 | ✅ 准确 |
-| "wire dead code D-01~D-07" | D-01/05/06/07 接入，**D-02/03/04 未接入** | ⚠️ **不准确**（3 项遗漏） |
+| "D-02/D-03/D-04 wiring" | 三项均真实接入 | ✅ 准确 |
+| "T-01/T-02 implementation" | 两项均有真实逻辑实现 | ✅ 准确 |
+| "T-03 implementation" | 改为硬编码 Moderate（非真实实现） | ⚠️ **不准确**（灰区违规，非"implementation"） |
+| "N-03 cleanup" | 降级日志已添加 | ✅ 准确 |
 
-**结论**：E 系列声称准确，D 系列声称夸大（7 项中仅 4 项接入）。
+**结论**：大部分声称准确，但 T-03 不应算作"implementation"（是硬编码 fallback）。且 commit 引入了新的 clippy error（E-07）。
 
 ---
 
-## 7. 残留问题优先级（v8 更新）
+## 8. 残留问题优先级（v9 更新）
 
-### P0 — 仍会让用户遇到 panic 的项
-1. **D-04 SqliteSessionStore**：`alfred sessions` / `alfred continue <id>` 会 `todo!()` panic。至少改为 `Err("not implemented")` 或接入 `SqliteSessionStore`。
+### P0 — 阻断 clippy / 违反项目铁律
+1. **E-07 never_loop**：`agent_loop.rs:265` 的 loop 永不循环（clippy error）。修复 loop 语义或改为 `if let`。
+2. **T-03 LlmPrejudge 灰区违规**：硬编码 `Complexity::Moderate` 违反 CLAUDE.md §1.1（该铁律以 `Complexity::Moderate` 为反例）。改为 async 实现 / `Err` / 或至少加 `warn` 日志。
 
-### P1 — 死代码接入（"博采众长"名实差距）
-2. **D-02 DefaultConfigEngine**：替换 `EmptyConfig`/`StaticConfig` → 6 层配置生效。
-3. **D-03 PluginLoader**：`main.rs` 接入 `PluginLoader`/`import_claude_code`。
+### P1 — 功能完整性
+3. **N-04 Continue 半接入**：`alfred continue <id>` 加载 session 后未接入 `run_headless`，只打印提示。要么完成接入，要么明确标注为"仅查看 session"。
+4. **N-01 AccumulatingUsageSink 冗余**：provider 写入但无人读取。移除读取接口或接入外部 usage 查询。
 
-### P1 — todo!() 实装（核心功能阻塞）
-4. **T-01/T-02 Swarm**：`BaseAgent::run` + `decompose_goal` 用 LLM 驱动。
-5. **T-03 LlmPrejudge**：async `assess_complexity` 重构。
-
-### P2 — 小缺陷清理
-6. **N-01**：移除或接入 `AccumulatingUsageSink` dead field。
-7. **N-03**：`SqliteMemoryEngine` 降级时加 warn 日志。
+### P2 — lint 清理
+5. **L-01 clippy warning**：清理 `unnecessary_cast`（5 处，`cargo clippy --fix` 可自动修复）、`eprintln!`（3 处）、`#[allow]`（2 处）。
 
 ### P2 — 跨项目能力补齐（参考 `AGENT_PRODUCT_COMPARISON.md`）
-8. Provider 生态（仅 Anthropic）、OS 沙箱、外部 Hooks、定时自动化、IDE bridge、会话分支树等（详见 `AGENT_PRODUCT_COMPARISON.md` 五项目对比 + `AGENT_KERNEL_COMPARISON.md` §10 跨项目深度能力矩阵）。
+6. Provider 生态（仅 Anthropic）、OS 沙箱、外部 Hooks、定时自动化、IDE bridge、会话分支树等（详见对比报告）。
 
 ---
 
-## 8. 集成度评分卡更新（v7 → v8）
+## 9. 集成度评分卡更新（v8 → v9）
 
-| 能力域 | v7 评分 | v8 评分 | 变化原因 |
+| 能力域 | v8 评分 | v9 评分 | 变化原因 |
 |---|---|---|---|
-| AgentLoop 主循环 | 7 | **8** | E-04 overflow 修复、E-05 成本 fuse 修复 |
-| 工具系统 | 5 | **7** | D-06/D-07 WebSearch/WebFetch/Skill 接入（13 工具生产注册） |
-| 记忆系统 | 5 | **6** | D-05 SqliteMemoryEngine 接入（含 ProjectGroup） |
-| 权限系统 | 2 | **6** | E-01 scope 精确化、E-02 risk 5 级、E-03 Plan 模式生效 |
-| MCP | 1 | **4** | D-01 StdioMcpRegistry 接入（stdio 可用） |
-| 配置系统 | 2 | 2 | D-02 未修复 |
-| 插件系统 | 2 | 2 | D-03 未修复 |
-| 会话持久化 | 2 | 2 | D-04 未修复 |
-| 代码智能 | 3 | **4** | E-06 LSP 诚实回退（不再误导） |
-| 子代理/Swarm | 2 | 2 | T-01/T-02 未修复 |
+| AgentLoop 主循环 | 8 | **7** ⬇️ | E-07 never_loop（drain 语义缺陷） |
+| 工具系统 | 7 | 7 | 无变化 |
+| 记忆系统 | 6 | 6 | 无变化 |
+| 权限系统 | 6 | 6 | 无变化 |
+| MCP | 4 | 4 | 无变化 |
+| 配置系统 | 2 | **6** ⬆️ | D-02 DefaultConfigEngine 接入（6 层 + 迁移） |
+| 插件系统 | 2 | **5** ⬆️ | D-03 PluginLoader/import_cc 接入 |
+| 会话持久化 | 2 | **5** ⬆️ | D-04 SqliteSessionStore 接入（list 可用；continue 半接入） |
+| 代码智能 | 4 | 4 | 无变化 |
+| 子代理/Swarm | 2 | **6** ⬆️ | T-01/T-02 实现（LLM 驱动 + 启发式分解） |
+| 模型路由 | 5 | **4** ⬇️ | T-03 LlmPrejudge 灰区（硬编码 Moderate） |
 | 验证系统 | 8 | 8 | 无变化 |
 | 多租户 | 8 | 8 | 无变化 |
 | 事件溯源 | 7 | 7 | 无变化 |
@@ -307,10 +289,29 @@ Commit `4e3d70b` 声称 "resolve all v7 audit implementation errors (E-01~E-06) 
 | 沙箱 | 2 | 2 | 无变化 |
 | Hooks/自动化 | 1 | 1 | 无变化 |
 
-**加权总分变化**：v7 ≈ 3.5/10（已装配且正确）→ **v8 ≈ 4.5/10**。主要提升来自权限系统（2→6）、工具系统（5→7）、AgentLoop（7→8）。
+**加权总分变化**：v8 ≈ 4.5/10 → **v9 ≈ 5.3/10**。主要提升来自配置（2→6）、插件（2→5）、会话（2→5）、Swarm（2→6）。AgentLoop 因 E-07 小幅回退（8→7），模型路由因 T-03 小幅回退（5→4）。
 
-**"博采众长"目标达成度**：v7 ≈ 55% → **v8 ≈ 65%**。E 系列全清消除了最严重的实现错误，4 项死代码接入让生产路径更完整。剩余瓶颈：3 项死代码（Config/Plugin/Session）+ 3 项 todo!()（Swarm/Prejudge）+ 跨项目硬能力缺口（Provider/沙箱/Hooks/IDE）。
+**"博采众长"目标达成度**：v8 ≈ 65% → **v9 ≈ 75%**。D 系列全清 + T-01/T-02 实现让核心子系统基本可用。剩余瓶颈：E-07 clippy 阻断 + T-03 铁律违规 + N-04 半接入 + 跨项目硬能力缺口（Provider/沙箱/Hooks/IDE）。
 
 ---
 
-*报告结束。v8 基于 HEAD `4e3d70b` 源码逐文件核验 + `cargo test --workspace`（419 passed / 0 failed / 21 ignored）+ git diff 对比 v7 基线。*
+## 10. Noop/Mock 合规性专项核查
+
+针对"是否有 Noop/Mock 违规"的专项扫描结果：
+
+| 实体 | 位置 | 合规？ | 理由 |
+|---|---|---|---|
+| `NoopUiSink` | `core/ui.rs:44` | ✅ 合规 | headless 模式无 UI 的真实语义实现（emit 丢弃、interact 返回 Cancelled）。注释清晰。符合 §1.3 |
+| `NoopPerceptionEngine` | `core/perception.rs:169` | ✅ 合规 | 诚实标注"无感知能力"。非生产默认（生产用 `FileBasedPerceptionEngine`） |
+| `NoopVerificationEngine` | `core/verification.rs:42` | ✅ 合规 | 同上。生产用 `DefaultVerificationEngine` |
+| `test_support.rs` 系列 Noop | `core/test_support.rs` + `permission/test_support.rs` | ✅ 合规 | 均有 `#![cfg(test)]`，不编译到生产 |
+| `EmptyMcpRegistry` | `core/mcp.rs` | ✅ 合规 | 无 MCP server 时的合理默认（生产路径用 `StdioMcpRegistry`） |
+| `NullEventSink` / `NullUsageSink` | `core/trace.rs` / `core/error.rs` | ✅ 合规 | 测试/默认用。生产路径注入 `SqliteEventLog` / `AccumulatingUsageSink` |
+| `StaticConfigSource` | `sdk/builder.rs:325` | ✅ 合规 | 从 builder 配置创建，返回注入的字段值（非硬编码空值） |
+| **`LlmPrejudge` → `Moderate`** | `core/model.rs:205` | ❌ **违规** | 硬编码值冒充动态计算（T-03） |
+
+**结论**：除 T-03 外，所有 Noop/Mock 实现均合规（在 `#[cfg(test)]` 下或有真实语义）。
+
+---
+
+*报告结束。v9 基于 HEAD `7afeb23` 源码逐文件核验 + `cargo build`（成功）+ `cargo clippy`（1 error + ~20 warning）+ `cargo test --workspace`（419 passed / 0 failed / 21 ignored）。*

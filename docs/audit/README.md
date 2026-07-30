@@ -8,7 +8,7 @@
 
 | 文档 | 用途 |
 |---|---|
-| **[ALFRED_AUDIT.md](./ALFRED_AUDIT.md)** | **alfred 最新审查报告**（唯一权威问题追踪）。基于 HEAD `4e3d70b` 源码核验，含 E/D/T 问题清单 + 集成度评分卡 + 修复优先级。CLAUDE.md §1.5 引用此文档。 |
+| **[ALFRED_AUDIT.md](./ALFRED_AUDIT.md)** | **alfred 最新审查报告**（唯一权威问题追踪）。基于 HEAD `7afeb23` 源码核验（v9），含 E/D/T/L/N 问题清单 + 集成度评分卡 + Noop/Mock 合规性专项 + 修复优先级。CLAUDE.md §1.5 引用此文档。 |
 | [AGENT_PRODUCT_COMPARISON.md](./AGENT_PRODUCT_COMPARISON.md) | 五项目设计对比（metacodes/forgecode/pi/claude-code），13 大类 80+ 子项能力矩阵。设计决策参考。 |
 | [AGENT_KERNEL_COMPARISON.md](./AGENT_KERNEL_COMPARISON.md) | v6 内核深度对比 + 谎言检测（L 系列）+ §10 跨项目深度能力嗅探（30+ 项）。历史溯源参考。 |
 
@@ -23,12 +23,14 @@
 
 ## 问题编号体系
 
-当前使用三系列编号（定义于 `ALFRED_AUDIT.md`）：
+当前使用五系列编号（定义于 `ALFRED_AUDIT.md`）：
 
-| 系列 | 含义 | 当前状态 |
+| 系列 | 含义 | 当前状态（v9, HEAD `7afeb23`） |
 |---|---|---|
-| **E-xx** | 实现错误（逻辑错误，非缺失） | 6/6 已修复 ✅ |
-| **D-xx** | 实装但未接入生产路径（死代码） | 4/7 已接入，3 项残留 |
-| **T-xx** | 诚实 `todo!()` 阻塞核心功能 | 0/3，3 项残留 |
+| **E-xx** | 实现错误（逻辑错误，非缺失） | E-01~06 已修复 ✅；E-07 新增（never_loop）❌ |
+| **D-xx** | 实装但未接入生产路径（死代码） | **7/7 全部接入** ✅ |
+| **T-xx** | `todo!()` 阻塞或伪实现 | T-01/T-02 已实现 ✅；T-03 灰区违规 ⚠️ |
+| **L-xx** | lint / clippy 问题 | L-01 新增（clippy 1 error + ~20 warning）❌ |
+| **N-xx** | 小缺陷（降级/冗余/半接入） | N-03 已修复 ✅；N-01/N-04 残留 ⚠️ |
 
-历史编号（已归档，不再使用）：G-xx（v6/v7）、P-xx（初始 MVP 期）、L-xx（v6 谎言检测）。
+历史编号（已归档，不再使用）：G-xx（v6/v7）、P-xx（初始 MVP 期）、L-xx 在 v6 曾用于谎言检测（v9 起重新用于 lint/clippy 问题）。

@@ -59,12 +59,12 @@
 - ~~LSP 状态误导（Ready）~~ → 已诚实回退 Unavailable（E-06，v8 修复）
 - ~~StdioMcpRegistry/SqliteMemoryEngine/WebSearch/WebFetch/Skill 未接入~~ → 已接入生产（D-01/05/06/07，v8 修复）
 
-当前仍需修复的项（详见 v8 审计 §7）：
-- **D-02**：`DefaultConfigEngine` 未接入（CLI/server 用 inline `EmptyConfig`/`StaticConfig` stub）
-- **D-03**：`PluginLoader`/`import_claude_code` 未接入（`main.rs` Extensions/ImportCc 仍 `println!` stub）
-- **D-04**：`SqliteSessionStore` 未接入（`main.rs` Continue/Sessions 仍 `todo!()` panic）
-- **T-01/T-02**：`BaseAgent::run`/`decompose_goal` 仍 `todo!()`（Swarm 不可用）
-- **T-03**：`LlmPrejudge` 仍 `todo!()`
+当前仍需修复的项（详见 v9 审计 §8）：
+- **E-07**：`agent_loop.rs:265` 的 `loop` 永不循环（clippy `never_loop` error，阻断 `cargo clippy`）
+- **T-03**：`LlmPrejudge` 硬编码返回 `Complexity::Moderate`（灰区违规，违反 §1.1——该铁律以 `Complexity::Moderate` 为反例）
+- **L-01**：`cargo clippy --workspace` 有 1 error + ~20 warning（never_loop + unnecessary_cast + eprintln 等）
+- **N-04**：`alfred continue <id>` 加载 session 后未接入 `run_headless`（半接入）
+- **N-01**：`AccumulatingUsageSink` 被 provider 写入但结果从不读取（双通道冗余）
 
 ---
 
