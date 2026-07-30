@@ -79,7 +79,11 @@ fn copy_md_files(src: &Path, dest: &Path) -> Result<usize, ImportError> {
         for entry in entries.filter_map(|e| e.ok()) {
             let path = entry.path();
             if path.extension().map(|e| e == "md").unwrap_or(false) {
-                let dest_path = dest.join(path.file_name().unwrap());
+                let file_name = match path.file_name() {
+                    Some(n) => n,
+                    None => continue,
+                };
+                let dest_path = dest.join(file_name);
                 fs::copy(&path, &dest_path)
                     .map_err(|e| ImportError::IoError(e.to_string()))?;
                 count += 1;
@@ -98,7 +102,10 @@ fn copy_skill_dirs(src: &Path, dest: &Path) -> Result<usize, ImportError> {
             if path.is_dir() {
                 let skill_file = path.join("SKILL.md");
                 if skill_file.exists() {
-                    let skill_name = path.file_name().unwrap().to_string_lossy().to_string();
+                    let skill_name = match path.file_name() {
+                        Some(n) => n.to_string_lossy().to_string(),
+                        None => continue,
+                    };
                     let dest_skill_dir = dest.join(&skill_name);
                     fs::create_dir_all(&dest_skill_dir)
                         .map_err(|e| ImportError::IoError(e.to_string()))?;
@@ -107,7 +114,7 @@ fn copy_skill_dirs(src: &Path, dest: &Path) -> Result<usize, ImportError> {
                         .map_err(|e| ImportError::IoError(e.to_string()))?;
                     count += 1;
                 }
-            } else if path.file_name().unwrap() == "SKILL.md" {
+            } else if path.file_name().map(|n| n == "SKILL.md").unwrap_or(false) {
                 // 顶层 SKILL.md
                 fs::copy(&path, dest.join("SKILL.md"))
                     .map_err(|e| ImportError::IoError(e.to_string()))?;

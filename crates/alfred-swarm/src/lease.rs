@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
-use parking_lot::Mutex;
 use tokio::time;
 use tracing::{info, warn};
 
@@ -187,7 +186,7 @@ mod tests {
 
         // 等待一点时间让 original expiry 接近
         sleep(Duration::from_millis(50));
-        let renewed = mgr.renew("task-1").unwrap_err();
+        let _renewed = mgr.renew("task-1").unwrap_err();
         // 需要先 grant
         let _ = mgr.grant(&"agent-1".to_string(), "task-1");
 

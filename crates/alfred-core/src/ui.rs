@@ -37,3 +37,17 @@ impl Default for UiTimeouts {
         }
     }
 }
+
+/// NoopUiSink — 无 UI 的默认实现
+/// emit 丢弃事件（headless 模式不需要 UI 推送），
+/// interact 返回 Cancel（无用户可交互）
+pub struct NoopUiSink;
+
+#[async_trait]
+impl UiSink for NoopUiSink {
+    async fn emit(&self, _event: &AgentEvent) {}
+
+    async fn interact(&self, _req: &UiRequest) -> UiResponse {
+        UiResponse::Cancelled { reason: alfred_proto::CancelReason::Disconnected }
+    }
+}

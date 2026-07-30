@@ -5,22 +5,23 @@
 
 use std::sync::Arc;
 
-use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use crate::compactor::Compactor;
 use crate::exec_env::ExecutionEnv;
 use crate::fs::FileSystem;
 use crate::hook::HookRegistry;
-use crate::mcp::{McpRegistry, NoopMcpRegistry};
-use crate::memory::{MemoryEngine, NoopMemoryEngine};
-use crate::perception::{NoopPerceptionEngine, PerceptionEngine};
+use crate::mcp::McpRegistry;
+use crate::memory::MemoryEngine;
+use crate::perception::PerceptionEngine;
 use crate::permission::{PermissionEngine, PermissionMode};
+use crate::provider::Provider;
 use crate::sandbox::SandboxEngine;
 use crate::session::SessionHandle;
 use crate::shell::Shell;
+use crate::trace::EventSink;
 use crate::ui::UiSink;
-use crate::verification::{NoopVerificationEngine, VerificationEngine};
+use crate::verification::VerificationEngine;
 
 use alfred_proto::ThinkingLevel;
 
@@ -40,18 +41,30 @@ pub struct Capabilities {
     pub compactor: Arc<dyn Compactor>,
     pub config: Arc<dyn ConfigSource>,
     pub cancel: CancellationToken,
+    pub event_sink: Arc<dyn EventSink>,
+    pub ui_sink: Arc<dyn UiSink>,
+    pub provider: Option<Arc<dyn Provider>>,
 }
 
 impl Capabilities {
-    /// 最小能力集（Noop 填充可选能力）
-    pub fn minimal(
+    /// 构建能力包——调用方必须注入全部 15 个能力实现
+    ///
+    /// 不再提供 Noop 默认填充——如果某能力确实不需要，
+    /// 调用方应显式传入一个"什么都不做但诚实标注"的实现。
+    pub fn builder(
         fs: Arc<dyn FileSystem>,
         shell: Arc<dyn Shell>,
         exec_env: Arc<dyn ExecutionEnv>,
         session: Arc<dyn SessionHandle>,
         permission: Arc<dyn PermissionEngine>,
         sandbox: Arc<dyn SandboxEngine>,
+        memory: Arc<dyn MemoryEngine>,
+        perception: Arc<dyn PerceptionEngine>,
+        verification: Arc<dyn VerificationEngine>,
+        mcp: Arc<dyn McpRegistry>,
+        compactor: Arc<dyn Compactor>,
         config: Arc<dyn ConfigSource>,
+        event_sink: Arc<dyn EventSink>,
     ) -> Self {
         Self {
             fs,
@@ -60,15 +73,60 @@ impl Capabilities {
             session,
             permission,
             sandbox,
-            memory: Arc::new(NoopMemoryEngine),
-            perception: Arc::new(NoopPerceptionEngine),
-            verification: Arc::new(NoopVerificationEngine),
-            mcp: Arc::new(NoopMcpRegistry),
+            memory,
+            perception,
+            verification,
+            mcp,
             hooks: Arc::new(HookRegistry::new()),
-            compactor: Arc::new(NoopCompactor),
+            compactor,
             config,
             cancel: CancellationToken::new(),
+            event_sink,
+            ui_sink: Arc::new(crate::ui::NoopUiSink),
+            provider: None,
         }
+    }
+
+    /// 替换 ui_sink
+    pub fn with_ui_sink(mut self, sink: Arc<dyn UiSink>) -> Self {
+        self.ui_sink = sink;
+        self
+    }
+
+    /// 替换 event_sink（用于注入 SqliteEventLog 等）
+    pub fn with_event_sink(mut self, sink: Arc<dyn EventSink>) -> Self {
+        self.event_sink = sink;
+        self
+    }
+
+    /// 克隆所有 Arc 字段重建 Capabilities（用于 tokio::spawn 跨线程）
+    /// Capabilities 本身非 Clone（含 dyn Arc），但所有字段都是 Arc，可共享。
+    pub fn clone_for_spawn(&self) -> Capabilities {
+        Capabilities {
+            fs: self.fs.clone(),
+            shell: self.shell.clone(),
+            exec_env: self.exec_env.clone(),
+            session: self.session.clone(),
+            permission: self.permission.clone(),
+            sandbox: self.sandbox.clone(),
+            memory: self.memory.clone(),
+            perception: self.perception.clone(),
+            verification: self.verification.clone(),
+            mcp: self.mcp.clone(),
+            hooks: self.hooks.clone(),
+            compactor: self.compactor.clone(),
+            config: self.config.clone(),
+            cancel: self.cancel.clone(),
+            event_sink: self.event_sink.clone(),
+            ui_sink: self.ui_sink.clone(),
+            provider: self.provider.clone(),
+        }
+    }
+
+    /// 替换 provider（用于 Swarm agent 注入 LLM provider）
+    pub fn with_provider(mut self, provider: Arc<dyn Provider>) -> Self {
+        self.provider = Some(provider);
+        self
     }
 }
 
@@ -96,30 +154,4 @@ pub struct SubagentSpec {
     pub max_depth: u32,
     pub model: Option<String>,
     pub thinking_level: Option<ThinkingLevel>,
-}
-
-/// Noop Compactor
-pub struct NoopCompactor;
-
-#[async_trait::async_trait]
-impl Compactor for NoopCompactor {
-    async fn should_compact(
-        &self,
-        _conv: &crate::session::Conversation,
-        _budget: &alfred_proto::TokenBudget,
-    ) -> bool {
-        false
-    }
-
-    async fn compact(
-        &self,
-        _conv: &mut crate::session::Conversation,
-        _caps: &Capabilities,
-    ) -> Result<alfred_proto::Usage, crate::compactor::CompactError> {
-        Ok(alfred_proto::Usage::zero())
-    }
-
-    fn preserves_task_anchors(&self) -> bool {
-        true
-    }
 }

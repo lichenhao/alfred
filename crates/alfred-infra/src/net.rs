@@ -2,12 +2,10 @@
 //!
 //! HTTP/3 优先 → HTTP/2 → HTTP/1.1 降级 + 并发控制 + 限流
 
-use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use dashmap::DashMap;
-use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 
 use alfred_proto::NetworkError;
@@ -157,17 +155,25 @@ pub struct NetPermit {
 /// 非 LLM 网络请求客户端
 pub struct NetClient {
     h1_client: reqwest::Client,
+    /// HTTP/2-only client（用于 H2Only 模式）
+    h2_client: reqwest::Client,
     scheduler: NetScheduler,
     protocol_preference: ProtocolPreference,
 }
 
 impl NetClient {
     pub fn new(config: NetSchedulerConfig) -> Self {
+        let timeout = config.default_timeout;
         Self {
             h1_client: reqwest::Client::builder()
-                .timeout(config.default_timeout)
+                .timeout(timeout)
                 .build()
-                .expect("reqwest client"),
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            h2_client: reqwest::Client::builder()
+                .timeout(timeout)
+                .http2_prior_knowledge()
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             scheduler: NetScheduler::new(config),
             protocol_preference: ProtocolPreference::PreferH3,
         }
@@ -193,10 +199,32 @@ impl NetClient {
 
         // 3. 按协议偏好发起请求
         let start = std::time::Instant::now();
-        let result = match self.protocol_preference {
-            ProtocolPreference::PreferH3 => self.fetch_h1(&req).await, // TODO: H3 降级
-            ProtocolPreference::H2Only => self.fetch_h1(&req).await, // TODO: H2
-            ProtocolPreference::H1Only => self.fetch_h1(&req).await,
+        let (result, protocol) = match self.protocol_preference {
+            ProtocolPreference::PreferH3 => {
+                // H3 降级：先尝试 H2（reqwest http2_prior_knowledge），失败再降级 H1
+                match self.fetch_h2(&req).await {
+                    Ok(resp) => (Ok(resp), "h2".to_string()),
+                    Err(h2_err) => {
+                        tracing::warn!(error = ?h2_err, "H2 failed, falling back to H1");
+                        match self.fetch_h1(&req).await {
+                            Ok(resp) => (Ok(resp), "h1.1".to_string()),
+                            Err(e) => (Err(e), "h1.1".to_string()),
+                        }
+                    }
+                }
+            }
+            ProtocolPreference::H2Only => {
+                match self.fetch_h2(&req).await {
+                    Ok(resp) => (Ok(resp), "h2".to_string()),
+                    Err(e) => (Err(e), "h2".to_string()),
+                }
+            }
+            ProtocolPreference::H1Only => {
+                match self.fetch_h1(&req).await {
+                    Ok(resp) => (Ok(resp), "h1.1".to_string()),
+                    Err(e) => (Err(e), "h1.1".to_string()),
+                }
+            }
         };
 
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -207,10 +235,53 @@ impl NetClient {
                 headers: resp.1,
                 body: resp.2,
                 duration_ms,
-                protocol: "h1.1".to_string(),
+                protocol,
             }),
             Err(e) => Err(e),
         }
+    }
+
+    /// HTTP/2 请求（用 reqwest http2_prior_knowledge）
+    async fn fetch_h2(&self, req: &NetRequest) -> Result<(u16, Vec<(String, String)>, Vec<u8>), NetworkError> {
+        let method = match req.method {
+            HttpMethod::Get => reqwest::Method::GET,
+            HttpMethod::Post => reqwest::Method::POST,
+            HttpMethod::Put => reqwest::Method::PUT,
+            HttpMethod::Delete => reqwest::Method::DELETE,
+            HttpMethod::Patch => reqwest::Method::PATCH,
+        };
+
+        let mut builder = self
+            .h2_client
+            .request(method, &req.url)
+            .timeout(req.timeout);
+
+        for (k, v) in &req.headers {
+            builder = builder.header(k, v);
+        }
+
+        if let Some(body) = &req.body {
+            builder = builder.body(body.clone());
+        }
+
+        let response = builder
+            .send()
+            .await
+            .map_err(|e| NetworkError::ConnectionFailed(format!("h2: {}", e)))?;
+
+        let status = response.status().as_u16();
+        let headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+            .collect();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| NetworkError::ConnectionFailed(format!("h2 body: {}", e)))?
+            .to_vec();
+
+        Ok((status, headers, body))
     }
 
     /// HTTP/1.1 请求（用 reqwest）

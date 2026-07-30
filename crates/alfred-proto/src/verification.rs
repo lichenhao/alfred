@@ -56,14 +56,6 @@ pub struct ArtifactRef {
     pub hash: Option<String>,
 }
 
-/// 检查结果（AcceptanceCheck::run 的返回值）
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CheckResult {
-    pub passed: bool,
-    pub output: String,
-    pub artifacts: Vec<ArtifactRef>,
-}
-
 /// 验证请求
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VerificationRequest {

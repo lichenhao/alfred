@@ -12,7 +12,7 @@ pub trait ConfigMigration: Send + Sync {
 
 /// 内置迁移链：按 `from_version` 升序执行。
 ///
-/// 当前 schema 默认版本为 1，迁移链为空占位；新增 breaking change 时在此追加。
+/// 当前 schema 默认版本为 1，迁移链为空；新增 breaking change 时在此追加。
 pub fn builtin_migrations() -> Vec<Box<dyn ConfigMigration>> {
     vec![]
 }

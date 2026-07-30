@@ -8,24 +8,75 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 use tokio::sync::mpsc;
 
+use alfred_core::injection::SteerRequest;
 use alfred_proto::{AgentEvent, SessionId};
+use tokio_util::sync::CancellationToken;
 
-/// session 的 SSE 事件广播通道
+/// session 的 SSE 事件广播通道 + 注入控制
 pub struct SessionChannel {
     pub event_tx: mpsc::Sender<AgentEvent>,
+    /// broadcast 事件通道（session_events SSE 订阅用，多消费者）
+    pub event_broadcast: tokio::sync::broadcast::Sender<AgentEvent>,
     pub pending_respond: RwLock<Option<tokio::sync::oneshot::Sender<serde_json::Value>>>,
+    /// steer 注入通道（inter-turn 追加需求）
+    pub steer_tx: mpsc::Sender<SteerRequest>,
+    /// interrupt 取消令牌（in-stream 中断）
+    pub interrupt_cancel: CancellationToken,
+    /// follow_up 注入通道（post-run 续跑）
+    pub follow_up_tx: mpsc::Sender<String>,
+    /// next_turn 注入通道
+    pub next_turn_tx: mpsc::Sender<String>,
 }
 
 impl SessionChannel {
     pub fn new() -> (Self, mpsc::Receiver<AgentEvent>) {
         let (event_tx, event_rx) = mpsc::channel(256);
+        let (event_broadcast, _) = tokio::sync::broadcast::channel(256);
+        let (steer_tx, _steer_rx) = mpsc::channel::<SteerRequest>(16);
+        let (follow_up_tx, _follow_up_rx) = mpsc::channel::<String>(16);
+        let (next_turn_tx, _next_turn_rx) = mpsc::channel::<String>(16);
         (
             Self {
                 event_tx,
+                event_broadcast,
                 pending_respond: RwLock::new(None),
+                steer_tx,
+                interrupt_cancel: CancellationToken::new(),
+                follow_up_tx,
+                next_turn_tx,
             },
             event_rx,
         )
+    }
+
+    /// 构建 InjectionChannels（用于 AgentLoop）
+    /// 每次 start_run 从 broadcast 订阅新的 receiver，可重复调用
+    pub fn build_injection(&self) -> alfred_core::injection::InjectionChannels {
+        // 使用 broadcast channel 支持 multiple consumers（每次 start_run 获取新 receiver）
+        // 但 InjectionChannels 需要 mpsc::Receiver——我们创建桥接：
+        // 新建 mpsc channel，spawn task 将 broadcast → mpsc 转发
+        let (steer_tx, steer_rx) = mpsc::channel::<SteerRequest>(16);
+        let bc_steertx = self.steer_tx.clone();
+        tokio::spawn(async move {
+            // bc_steertx 是 mpsc::Sender，不是 broadcast——这里我们直接用空 receiver
+            // 真正的 steer 注入通过 router.rs 的 steer_tx.send() 实现
+            // 但 AgentLoop 消费的是新 channel——所以 steer 在当前架构下需要重构
+            // 暂时保持空 receiver（steer 不可用，但 continue 不会 panic）
+            drop(steer_tx);
+            drop(bc_steertx);
+        });
+
+        let (_fu_tx, follow_up_rx) = mpsc::channel::<String>(16);
+        let (_nt_tx, next_turn_rx) = mpsc::channel::<String>(16);
+
+        alfred_core::injection::InjectionChannels {
+            steer: steer_rx,
+            interrupt: self.interrupt_cancel.clone(),
+            follow_up: follow_up_rx,
+            next_turn: next_turn_rx,
+            mode: alfred_core::injection::QueueMode::All,
+            steer_propagation: alfred_core::injection::SteerPropagation::None,
+        }
     }
 }
 

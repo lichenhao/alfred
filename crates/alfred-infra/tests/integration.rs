@@ -50,3 +50,132 @@ fn test_protocol_preference() {
     let pref = ProtocolPreference::PreferH3;
     assert_eq!(pref, ProtocolPreference::PreferH3);
 }
+
+#[tokio::test]
+async fn test_sqlite_session_save_load_roundtrip() {
+    use alfred_core::session::{Session, Conversation};
+    use alfred_core::injection::InjectionChannels;
+    use alfred_proto::{Message, Role, ContentBlock, Usage, SessionMode, SessionConfig};
+    use tokio_util::sync::CancellationToken;
+
+    let store = SqliteSessionStore::in_memory().unwrap();
+
+    // 构建一个 Session
+    let id = SessionId::new();
+    let (_, steer_rx) = tokio::sync::mpsc::channel(16);
+    let (_, fu_rx) = tokio::sync::mpsc::channel(16);
+    let (_, nt_rx) = tokio::sync::mpsc::channel(16);
+    let sess = Session {
+        id: id.clone(),
+        conversation: Conversation {
+            messages: vec![
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text("hello".to_string())],
+                    interrupted: false,
+                    metadata: None,
+                },
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text("world".to_string())],
+                    interrupted: false,
+                    metadata: None,
+                },
+            ],
+            boundary: 0,
+            task_anchors: std::collections::HashSet::new(),
+        },
+        config: SessionConfig {
+            model: None, fallback_model: None, thinking_level: None,
+            max_iterations: 10, max_continuations: 3, cost_budget_usd: None,
+            acceptance_spec: None,
+        },
+        usage: Usage::zero(),
+        permission_rules: vec![],
+        active_tools: std::collections::HashSet::new(),
+        task_dag_id: None,
+        goal_ref: None,
+        mode: SessionMode::Normal,
+        injection: InjectionChannels {
+            steer: steer_rx,
+            interrupt: CancellationToken::new(),
+            follow_up: fu_rx,
+            next_turn: nt_rx,
+            mode: alfred_core::QueueMode::All,
+            steer_propagation: alfred_core::SteerPropagation::None,
+        },
+        boundary: 0,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+
+    // save
+    store.save(&sess).await.unwrap();
+
+    // load
+    let loaded = store.load(&id).await.unwrap();
+    assert_eq!(loaded.id, sess.id);
+    assert_eq!(loaded.conversation.messages.len(), 2);
+    assert_eq!(loaded.conversation.boundary, sess.conversation.boundary);
+    // 验证消息内容
+    match &loaded.conversation.messages[0].content[0] {
+        ContentBlock::Text(t) => assert_eq!(t, "hello"),
+        _ => panic!("expected text content"),
+    }
+}
+
+#[tokio::test]
+async fn test_sqlite_session_load_not_found() {
+    let store = SqliteSessionStore::in_memory().unwrap();
+    let id = SessionId::new();
+    let result = store.load(&id).await;
+    assert!(result.is_err());
+    match result {
+        Err(alfred_proto::SessionError::NotFound(_)) => {}
+        Err(e) => panic!("expected NotFound, got: {:?}", e),
+        Ok(_) => panic!("expected error"),
+    }
+}
+
+#[tokio::test]
+async fn test_sqlite_session_delete() {
+    use alfred_core::session::{Session, Conversation};
+    use alfred_core::injection::InjectionChannels;
+    use alfred_proto::{Usage, SessionMode, SessionConfig};
+    use tokio_util::sync::CancellationToken;
+
+    let store = SqliteSessionStore::in_memory().unwrap();
+    let id = SessionId::new();
+    let (_, steer_rx) = tokio::sync::mpsc::channel(16);
+    let (_, fu_rx) = tokio::sync::mpsc::channel(16);
+    let (_, nt_rx) = tokio::sync::mpsc::channel(16);
+    let sess = Session {
+        id: id.clone(),
+        conversation: Conversation::new(),
+        config: SessionConfig {
+            model: None, fallback_model: None, thinking_level: None,
+            max_iterations: 10, max_continuations: 3, cost_budget_usd: None,
+            acceptance_spec: None,
+        },
+        usage: Usage::zero(),
+        permission_rules: vec![],
+        active_tools: std::collections::HashSet::new(),
+        task_dag_id: None,
+        goal_ref: None,
+        mode: SessionMode::Normal,
+        injection: InjectionChannels {
+            steer: steer_rx, interrupt: CancellationToken::new(),
+            follow_up: fu_rx, next_turn: nt_rx,
+            mode: alfred_core::QueueMode::All,
+            steer_propagation: alfred_core::SteerPropagation::None,
+        },
+        boundary: 0,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+
+    store.save(&sess).await.unwrap();
+    store.delete(&id).await.unwrap();
+    // 再 load 应该 NotFound
+    assert!(store.load(&id).await.is_err());
+}

@@ -12,6 +12,11 @@ alfred-infra = { path = "../alfred-infra" }
 alfred-tools = { path = "../alfred-tools" }
 alfred-extensions = { path = "../alfred-extensions" }
 alfred-swarm = { path = "../alfred-swarm" }
+alfred-memory = { path = "../alfred-memory" }
+alfred-perception = { path = "../alfred-perception" }
+alfred-verification = { path = "../alfred-verification" }
+alfred-permission = { path = "../alfred-permission" }
+alfred-sandbox = { path = "../alfred-sandbox" }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 serde = { workspace = true }
@@ -26,6 +31,10 @@ async-trait = { workspace = true }
 futures = { workspace = true }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-stream = { version = "0.1" }
+async-stream = "0.3"
 
 [dev-dependencies]
 tower = { workspace = true }
+
+[lints]
+workspace = true

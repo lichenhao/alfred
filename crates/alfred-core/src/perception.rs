@@ -164,42 +164,39 @@ pub enum LspStatus {
     Unavailable,
 }
 
-/// Noop 实现
+/// NoopPerceptionEngine — 诚实的"无感知能力"实现
+/// 不伪装有数据，而是返回 Err 告知调用方感知不可用
 pub struct NoopPerceptionEngine;
 
 #[async_trait]
 impl PerceptionEngine for NoopPerceptionEngine {
-    async fn symbols(&self, _: &Path) -> Result<Vec<Symbol>, PerceptionError> {
-        Ok(vec![])
-    }
-    async fn definitions(&self, _: &str) -> Result<Vec<Location>, PerceptionError> {
-        Ok(vec![])
-    }
-    async fn references(&self, _: &str) -> Result<Vec<Location>, PerceptionError> {
-        Ok(vec![])
-    }
-    async fn diagnostics(&self, _: &Path) -> Result<Vec<Diagnostic>, PerceptionError> {
-        Ok(vec![])
-    }
-    async fn ast(&self, _: &Path) -> Result<AstTree, PerceptionError> {
+    async fn symbols(&self, _path: &Path) -> Result<Vec<Symbol>, PerceptionError> {
         Err(PerceptionError::LspUnavailable)
     }
-    async fn dependency_graph(&self, _: &Path) -> Result<DepGraph, PerceptionError> {
-        Ok(DepGraph {
-            nodes: vec![],
-            edges: vec![],
-        })
+    async fn definitions(&self, _query: &str) -> Result<Vec<Location>, PerceptionError> {
+        Err(PerceptionError::LspUnavailable)
     }
-    async fn call_graph(&self, _: &Path) -> Result<CallGraph, PerceptionError> {
-        Ok(CallGraph {
-            nodes: vec![],
-            edges: vec![],
-        })
+    async fn references(&self, _query: &str) -> Result<Vec<Location>, PerceptionError> {
+        Err(PerceptionError::LspUnavailable)
     }
-    async fn project_structure(&self, _: &Path) -> Result<ProjectTree, PerceptionError> {
+    async fn diagnostics(&self, _path: &Path) -> Result<Vec<Diagnostic>, PerceptionError> {
+        Err(PerceptionError::LspUnavailable)
+    }
+    async fn ast(&self, _path: &Path) -> Result<AstTree, PerceptionError> {
+        Err(PerceptionError::LspUnavailable)
+    }
+    async fn dependency_graph(&self, _path: &Path) -> Result<DepGraph, PerceptionError> {
+        Err(PerceptionError::LspUnavailable)
+    }
+    async fn call_graph(&self, _path: &Path) -> Result<CallGraph, PerceptionError> {
+        Err(PerceptionError::LspUnavailable)
+    }
+    async fn project_structure(&self, path: &Path) -> Result<ProjectTree, PerceptionError> {
+        // project_structure 可以从文件系统直接读取，不需要 LSP
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         Ok(ProjectTree {
             root: ProjectTreeNode {
-                name: String::new(),
+                name,
                 kind: ProjectNodeKind::Directory,
                 children: vec![],
             },

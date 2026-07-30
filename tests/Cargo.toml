@@ -1,0 +1,90 @@
+[package]
+name = "alfred-blackbox"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+alfred-core = { path = "../crates/alfred-core" }
+alfred-proto = { path = "../crates/alfred-proto" }
+alfred-memory = { path = "../crates/alfred-memory" }
+alfred-perception = { path = "../crates/alfred-perception" }
+alfred-permission = { path = "../crates/alfred-permission" }
+alfred-sandbox = { path = "../crates/alfred-sandbox" }
+alfred-verification = { path = "../crates/alfred-verification" }
+alfred-infra = { path = "../crates/alfred-infra" }
+alfred-tools = { path = "../crates/alfred-tools" }
+alfred-swarm = { path = "../crates/alfred-swarm" }
+alfred-server = { path = "../crates/alfred-server" }
+alfred-extensions = { path = "../crates/alfred-extensions" }
+alfred-cli = { path = "../crates/alfred-cli" }
+async-trait = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+tempfile = "3"
+parking_lot = { workspace = true }
+tokio-util = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tower = "0.5"
+dashmap = { workspace = true }
+axum = { workspace = true }
+
+[lib]
+path = "harness.rs"
+
+[[test]]
+name = "blackbox"
+path = "blackbox.rs"
+
+[[test]]
+name = "evals"
+path = "evals.rs"
+
+[[test]]
+name = "integration"
+path = "integration_tests.rs"
+
+[[test]]
+name = "server_ext"
+path = "server_ext_tests.rs"
+
+[[test]]
+name = "edge_cases"
+path = "edge_case_tests.rs"
+
+[[test]]
+name = "trace_verification"
+path = "trace_verification_tests.rs"
+
+[[test]]
+name = "hook_verification"
+path = "hook_verification_tests.rs"
+
+[[test]]
+name = "fuse_verification"
+path = "fuse_verification_tests.rs"
+
+[[test]]
+name = "bash_verification"
+path = "bash_verification_tests.rs"
+
+[[test]]
+name = "server_production"
+path = "server_production_tests.rs"
+
+[[test]]
+name = "tool_verification"
+path = "tool_verification_tests.rs"
+
+[[test]]
+name = "real_llm_blackbox"
+path = "real_llm_blackbox_tests.rs"
+
+[[test]]
+name = "evaluation_suite"
+path = "evaluation_suite_tests.rs"
+
+[lints]
+workspace = true

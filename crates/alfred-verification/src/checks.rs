@@ -5,6 +5,7 @@
 //! - `NoSyntaxErrorCheck`：扫描源文件中的语法错误标记（deterministic）
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
@@ -150,7 +151,7 @@ impl AcceptanceCheck for FileExistsCheck {
 
 /// 检查源文件无语法错误的确定性检查。
 ///
-/// Wave 2 B5 不依赖 tree-sitter / LSP，采用轻量启发式：
+/// 轻量启发式（不依赖 tree-sitter / LSP，AST 改造见 issues/P-09）：
 /// 扫描 Rust 源文件中的明显语法错误标记（`error[`、`expected one of`、
 /// `unmatched`、`unexpected token` 等）以及未闭合的 delimiter 计数。
 /// 适用于编译器输出残留 / 明显的括号不平衡检测。
@@ -285,4 +286,127 @@ fn check_balance(content: &str) -> Option<String> {
         return Some(format!("unbalanced `{{` count={}", brace));
     }
     None
+}
+
+/// LLM Judge 检查 — advisory-only（非 deterministic，无 veto 权）。
+///
+/// 借鉴 cc 的 VERIFICATION_AGENT：构造判定 prompt，调用 Provider.stream()，
+/// 解析输出中的 VERDICT: PASS / VERDICT: FAIL。
+/// 仅作为 advisory 证据参与，不行使 veto 权——确定性检查是唯一的 veto 源。
+pub struct LlmJudgeCheck {
+    /// 判定 prompt（描述任务完成标准）
+    pub criteria: String,
+    /// Provider 引用（用于调用 LLM）
+    pub provider: Arc<dyn alfred_core::Provider>,
+    /// 模型 ID
+    pub model: String,
+    /// 检查名称
+    pub name: String,
+}
+
+impl LlmJudgeCheck {
+    pub fn new(
+        criteria: impl Into<String>,
+        provider: Arc<dyn alfred_core::Provider>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            criteria: criteria.into(),
+            provider,
+            model: model.into(),
+            name: "llm_judge".to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl AcceptanceCheck for LlmJudgeCheck {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn is_deterministic(&self) -> bool {
+        false // advisory-only，无 veto 权
+    }
+
+    async fn run(&self, caps: &Capabilities) -> Result<CheckResult, VerificationError> {
+        // 构造判定 prompt（借鉴 cc VERIFICATION_SYSTEM_PROMPT）
+        let system_prompt = "You are a verification agent. Your sole purpose is to verify whether the task has been completed correctly.\n\nYou must:\n1. Review the completion criteria\n2. Determine if the task is complete\n\nAfter reviewing, output:\nVERDICT: PASS\nor\nVERDICT: FAIL\nfollowed by your reasoning.";
+
+        let user_msg = format!(
+            "Completion criteria:\n{}\n\nDetermine if the task meets these criteria.",
+            self.criteria
+        );
+
+        // 构造 ProviderCtx
+        let ctx = alfred_core::ProviderCtx {
+            cancel: caps.cancel.clone(),
+            usage_sink: std::sync::Arc::new(alfred_core::NullUsageSink),
+            trace_span: tracing::Span::current(),
+        };
+
+        // 构造 ProviderRequest
+        use alfred_proto::{ProviderMessage, ProviderContent, ToolChoice};
+        let request = alfred_proto::ProviderRequest {
+            model: self.model.clone(),
+            messages: vec![
+                ProviderMessage {
+                    role: "user".to_string(),
+                    content: vec![ProviderContent::Text(system_prompt.to_string())],
+                },
+                ProviderMessage {
+                    role: "user".to_string(),
+                    content: vec![ProviderContent::Text(user_msg)],
+                },
+            ],
+            system_prompt: system_prompt.to_string(),
+            max_tokens: 1024,
+            temperature: Some(0.0),
+            tool_choice: ToolChoice::None,
+            cache_control: vec![],
+            credential: alfred_proto::Credential::None,
+            thinking: alfred_proto::ThinkingParams::Disabled,
+            tools: vec![],
+        };
+
+        // 调用 provider stream
+        let mut stream = match self.provider.stream(&request, &ctx).await {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(CheckResult {
+                    passed: false,
+                    output: format!("LLM judge provider error: {:?}", e),
+                    artifacts: vec![],
+                });
+            }
+        };
+
+        // 收集响应文本
+        let mut response_text = String::new();
+        use futures::StreamExt;
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(alfred_core::StreamChunk::TextDelta(text)) => response_text.push_str(&text),
+                Ok(_) => {}
+                Err(e) => {
+                    response_text.push_str(&format!("\n[stream error: {:?}]", e));
+                    break;
+                }
+            }
+        }
+
+        // 解析 VERDICT
+        let passed = response_text.contains("VERDICT: PASS");
+        let output = format!(
+            "LLM Judge verdict: {}\n\n{}",
+            if passed { "PASS" } else { "FAIL" },
+            response_text
+        );
+
+        Ok(CheckResult {
+            passed,
+            output,
+            artifacts: vec![],
+        })
+    }
 }

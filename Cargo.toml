@@ -16,13 +16,41 @@ members = [
     "crates/alfred-server",
     "crates/alfred-cli",
     "crates/alfred-sdk",
+    "tests",
+    "benches/eval",
 ]
-exclude = ["spikes"]
+exclude = ["docs/archive/dev-plans/spikes"]
 
 [workspace.package]
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
+
+[workspace.lints.rust]
+# 禁止 unsafe 代码——所有 crate 生效，编译期强制
+unsafe_code = "forbid"
+# 禁止未使用代码
+dead_code = "warn"
+unused_imports = "warn"
+unused_variables = "warn"
+unused_mut = "warn"
+unused_assignments = "warn"
+
+[workspace.lints.clippy]
+# 禁止用 allow 绕过 lint
+# 禁止常见反模式
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+# 强制正确错误处理
+result_large_err = "warn"
+# 禁止不必要的安全绕过
+allow_attributes = "warn"
 
 [workspace.dependencies]
 # 共享依赖版本锁定
@@ -31,6 +59,8 @@ serde_json = "1"
 bincode = "2"
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["rt"] }
 trait-variant = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
@@ -57,3 +87,5 @@ ratatui = "0.28"
 rusqlite = { version = "0.31", features = ["bundled"] }
 bumpalo = "3"
 futures = "0.3"
+tree-sitter = "0.25"
+tree-sitter-rust = "0.23"

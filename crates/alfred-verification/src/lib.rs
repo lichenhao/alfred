@@ -1,6 +1,6 @@
 //! alfred-verification — 完成判定引擎
 //!
-//! Wave 2 B5：实现 `DefaultVerificationEngine`，遵循 §6.10 / §15 的完成判定模型：
+//! 实现 `DefaultVerificationEngine`，遵循 §6.10 / §15 的完成判定模型：
 //! - 确定性检查（`is_deterministic == true`）有 veto 权：任一 fail → `VerificationResult::Fail`
 //! - 非 deterministic check（如 LLM judge）仅 advisory：fail 不影响最终结果
 //! - 全部 deterministic + advisory pass → `Pass`（收集 evidence）
@@ -11,7 +11,7 @@
 mod checks;
 mod engine;
 
-pub use checks::{CargoTestCheck, FileExistsCheck, NoSyntaxErrorCheck};
+pub use checks::{CargoTestCheck, FileExistsCheck, LlmJudgeCheck, NoSyntaxErrorCheck};
 pub use engine::DefaultVerificationEngine;
 
 // Re-export core/proto types for downstream consumers

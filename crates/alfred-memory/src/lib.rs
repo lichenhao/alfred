@@ -1,6 +1,6 @@
-//! alfred-memory — 三通道记忆引擎（in-memory MVP）
+//! alfred-memory — 三通道记忆引擎（内存版，测试用）
 //!
-//! Wave 2 B3 交付：内存 HashMap 实现，不依赖 rusqlite（Wave 3 才加持久化）。
+//! 内存 HashMap 实现，SQLite 持久化见 `sqlite` 模块。
 //!
 //! 三通道：
 //! - 通道 A：项目记忆（load_project_memory 从 CLAUDE.md 加载）
@@ -9,6 +9,15 @@
 //!
 //! 另含任务 DAG（task_frontier / task_update / task_commit_dag）与文档导出
 //!（export_docs / export_dag，GraphViz DOT）。
+
+mod sqlite;
+mod compactor;
+mod kg_bridge;
+mod consolidator;
+
+pub use compactor::SimpleCompactor;
+pub use kg_bridge::export_symbols_to_kg;
+pub use consolidator::{consolidate, ConsolidatorConfig};
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,8 +29,11 @@ use tracing::debug;
 use alfred_core::{DocSection, MemoryEngine, ProjectMemory};
 use alfred_proto::{
     CommittedPlan, DagId, ExportScope, KgQuery, KgResult, MemoryEntry, MemoryEntity, MemoryError,
-    MemoryId, MemoryRelation, ProposedPlan, RecallScope, ScoredEntity, TaskId, TaskNode, TaskStatus,
+    MemoryId, MemoryKind, MemoryRelation, ProposedPlan, RecallScope, ScoredEntity, TaskId, TaskNode, TaskStatus,
+    EntityKind,
 };
+
+pub use sqlite::SqliteMemoryEngine;
 
 // ═══════════════════════════════════════════════════════════════
 // 内部数据结构
@@ -29,10 +41,7 @@ use alfred_proto::{
 
 /// 一个已提交的 DAG（任务图）
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 struct StoredDag {
-    dag_id: DagId,
-    root_task_id: TaskId,
     nodes: Vec<TaskNode>,
     /// step_index -> PlanStep.text，用于 export
     step_texts: Vec<String>,
@@ -40,17 +49,17 @@ struct StoredDag {
 
 /// KG 内部实体记录（含被引用计数 / 时间戳用于 score 衰减）
 #[derive(Debug, Clone)]
-struct StoredEntity {
-    entity: MemoryEntity,
-    created_at: chrono::DateTime<chrono::Utc>,
-    hit_count: u32,
+pub(crate) struct StoredEntity {
+    pub entity: MemoryEntity,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub hit_count: u32,
 }
 
 // ═══════════════════════════════════════════════════════════════
 // InMemoryMemoryEngine
 // ═══════════════════════════════════════════════════════════════
 
-/// 内存版记忆引擎（Wave 2 MVP，无持久化）。
+/// 内存版记忆引擎（测试用，见 issues/P-02）。
 ///
 /// 线程安全：内部所有字段使用 `parking_lot::RwLock` 保护。
 pub struct InMemoryMemoryEngine {
@@ -81,70 +90,81 @@ impl InMemoryMemoryEngine {
             task_index: RwLock::new(HashMap::new()),
         }
     }
+}
 
-    /// 简单关键词分词（小写、按非字母数字切分）
-    fn tokenize(query: &str) -> Vec<String> {
-        query
-            .to_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .collect()
-    }
+/// 简单关键词分词（小写、按非字母数字切分）
+pub(crate) fn tokenize(query: &str) -> Vec<String> {
+    query
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
 
-    /// 计算自管记忆条目的匹配分数（0.0..=1.0）
-    fn score_entry(query_tokens: &[String], entry: &MemoryEntry) -> f32 {
-        if query_tokens.is_empty() {
-            return 1.0;
-        }
-        let content_lower = entry.content.to_lowercase();
-        let mut hits = 0usize;
-        for tok in query_tokens {
-            if content_lower.contains(tok) {
-                hits += 1;
-            }
-        }
-        hits as f32 / query_tokens.len() as f32
+/// MemoryLevel 数值化（用于 max_level 过滤）
+pub(crate) fn memory_level_rank(level: alfred_proto::MemoryLevel) -> u8 {
+    use alfred_proto::MemoryLevel;
+    match level {
+        MemoryLevel::Session => 0,
+        MemoryLevel::Project => 1,
+        MemoryLevel::ProjectGroup => 2,
+        MemoryLevel::User => 3,
     }
+}
 
-    /// 计算 KG 实体匹配分数 + 衰减
-    fn score_entity(
-        query_tokens: &[String],
-        stored: &StoredEntity,
-        scope: &RecallScope,
-    ) -> f32 {
-        if query_tokens.is_empty() {
-            return 1.0;
-        }
-        let content_lower = stored.entity.content.to_lowercase();
-        let mut hits = 0usize;
-        for tok in query_tokens {
-            if content_lower.contains(tok) {
-                hits += 1;
-            }
-        }
-        let raw = hits as f32 / query_tokens.len() as f32;
-        if raw == 0.0 {
-            return 0.0;
-        }
-        // 时间衰减：每命中一次 +hit_count 提升，时间越久越衰减
-        let age_secs = chrono::Utc::now()
-            .signed_duration_since(stored.created_at)
-            .num_seconds()
-            .max(0) as f32;
-        let decay = scope.decay_factor.powf(age_secs / 3600.0); // 每小时衰减一次
-        let boost = 1.0 + 0.05 * stored.hit_count as f32;
-        (raw * decay * boost).clamp(0.0, 1.0)
+/// 计算自管记忆条目的匹配分数（0.0..=1.0）
+pub(crate) fn score_entry_impl(query_tokens: &[String], entry: &MemoryEntry) -> f32 {
+    if query_tokens.is_empty() {
+        return 1.0;
     }
+    let content_lower = entry.content.to_lowercase();
+    let mut hits = 0usize;
+    for tok in query_tokens {
+        if content_lower.contains(tok) {
+            hits += 1;
+        }
+    }
+    hits as f32 / query_tokens.len() as f32
+}
 
-    /// 收集与某实体相关的所有关系
-    fn relations_for(entity_id: &str, relations: &[MemoryRelation]) -> Vec<MemoryRelation> {
-        relations
-            .iter()
-            .filter(|r| r.from == entity_id || r.to == entity_id)
-            .cloned()
-            .collect()
+/// 计算 KG 实体匹配分数 + 衰减
+pub(crate) fn score_entity_impl(
+    query_tokens: &[String],
+    stored: &StoredEntity,
+    scope: &RecallScope,
+) -> f32 {
+    if query_tokens.is_empty() {
+        return 1.0;
     }
+    let content_lower = stored.entity.content.to_lowercase();
+    let mut hits = 0usize;
+    for tok in query_tokens {
+        if content_lower.contains(tok) {
+            hits += 1;
+        }
+    }
+    let raw = hits as f32 / query_tokens.len() as f32;
+    if raw == 0.0 {
+        return 0.0;
+    }
+    // 时间衰减：每命中一次 +hit_count 提升，时间越久越衰减
+    let age_secs = chrono::Utc::now()
+        .signed_duration_since(stored.created_at)
+        .num_seconds()
+        .max(0) as f32;
+    let decay = scope.decay_factor.powf(age_secs / 3600.0); // 每小时衰减一次
+    let boost = 1.0 + 0.05 * stored.hit_count as f32;
+    (raw * decay * boost).clamp(0.0, 1.0)
+}
+
+/// 收集与某实体相关的所有关系
+pub(crate) fn relations_for_impl(entity_id: &str, relations: &[MemoryRelation]) -> Vec<MemoryRelation> {
+    relations
+        .iter()
+        .filter(|r| r.from == entity_id || r.to == entity_id)
+        .cloned()
+        .collect()
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -156,32 +176,53 @@ impl MemoryEngine for InMemoryMemoryEngine {
     // ── 通道 A：项目记忆 ───────────────────────────────────────
 
     async fn load_project_memory(&self, cwd: &Path) -> Result<ProjectMemory, MemoryError> {
-        // 优先 CLAUDE.md，回退 .alfred/memory/PROJECT.md
-        let candidates = [
-            cwd.join("CLAUDE.md"),
-            cwd.join(".alfred").join("memory").join("PROJECT.md"),
-        ];
-        for path in &candidates {
-            if path.is_file() {
-                let body = std::fs::read_to_string(path).map_err(|e| {
-                    MemoryError::StoreFailure(format!("read {}: {e}", path.display()))
-                })?;
-                let sections = parse_markdown_sections(&body, &path.to_string_lossy());
-                debug!(
-                    "load_project_memory: loaded {} sections from {}",
-                    sections.len(),
-                    path.display()
-                );
-                return Ok(ProjectMemory {
-                    sections,
-                    source_path: path.clone(),
-                });
+        // 层级加载：从 cwd 向上递归到 home/root，收集所有 CLAUDE.md，
+        // 顺序为 root→cwd（子目录覆盖父目录），借鉴 metacodes §1.2 upward recursion
+        let mut sections = Vec::new();
+        let mut source_path = std::path::PathBuf::new();
+
+        // 收集从 cwd 到 root 的所有 CLAUDE.md 路径（reverse: root first）
+        let mut claude_paths = Vec::new();
+        let mut current = Some(cwd);
+        while let Some(dir) = current {
+            let candidate = dir.join("CLAUDE.md");
+            if candidate.is_file() {
+                claude_paths.push(candidate);
             }
+            // 也检查 .alfred/memory/PROJECT.md
+            let project_md = dir.join(".alfred").join("memory").join("PROJECT.md");
+            if project_md.is_file() {
+                claude_paths.push(project_md);
+            }
+            current = dir.parent();
         }
-        // 无文件：返回空，不视为错误
+        // 反转：root → cwd 顺序（父目录先加载，子目录覆盖）
+        claude_paths.reverse();
+
+        for path in &claude_paths {
+            let body = std::fs::read_to_string(path).map_err(|e| {
+                MemoryError::StoreFailure(format!("read {}: {e}", path.display()))
+            })?;
+            let parsed = parse_markdown_sections(&body, &path.to_string_lossy());
+            debug!(
+                "load_project_memory: loaded {} sections from {}",
+                parsed.len(),
+                path.display()
+            );
+            sections.extend(parsed);
+            source_path = path.clone();
+        }
+
+        if sections.is_empty() {
+            // 无文件：返回空，不视为错误
+            return Ok(ProjectMemory {
+                sections: vec![],
+                source_path: std::path::PathBuf::new(),
+            });
+        }
         Ok(ProjectMemory {
-            sections: vec![],
-            source_path: std::path::PathBuf::new(),
+            sections,
+            source_path,
         })
     }
 
@@ -192,11 +233,20 @@ impl MemoryEngine for InMemoryMemoryEngine {
         query: &str,
         scope: &RecallScope,
     ) -> Result<Vec<MemoryEntry>, MemoryError> {
-        let tokens = Self::tokenize(query);
+        let tokens = tokenize(query);
         let mem = self.auto_mem.read();
+        let max_level_rank = scope.max_level.map(memory_level_rank);
         let mut scored: Vec<(f32, MemoryEntry)> = mem
             .values()
-            .map(|e| (Self::score_entry(&tokens, e), e.clone()))
+            .filter(|e| {
+                // max_level 过滤：只召回 <= max_level 的记忆
+                if let Some(max_rank) = max_level_rank {
+                    memory_level_rank(e.level) <= max_rank
+                } else {
+                    true
+                }
+            })
+            .map(|e| (score_entry_impl(&tokens, e), e.clone()))
             .filter(|(s, _)| *s >= scope.min_score)
             .collect();
         // 降序按分数
@@ -215,7 +265,7 @@ impl MemoryEngine for InMemoryMemoryEngine {
     // ── 通道 C：图记忆 ─────────────────────────────────────────
 
     async fn kg_query(&self, q: &KgQuery) -> Result<KgResult, MemoryError> {
-        let tokens = Self::tokenize(&q.query);
+        let tokens = tokenize(&q.query);
         let entities = self.entities.read();
         let relations = self.relations.read();
         let mut scored: Vec<ScoredEntity> = entities
@@ -227,8 +277,8 @@ impl MemoryEngine for InMemoryMemoryEngine {
                     .unwrap_or(true)
             })
             .map(|s| {
-                let score = Self::score_entity(&tokens, s, &q.scope);
-                let matched = Self::relations_for(&s.entity.id, &relations);
+                let score = score_entity_impl(&tokens, s, &q.scope);
+                let matched = relations_for_impl(&s.entity.id, &relations);
                 ScoredEntity {
                     entity: s.entity.clone(),
                     score,
@@ -282,14 +332,14 @@ impl MemoryEngine for InMemoryMemoryEngine {
         query: &str,
         scope: &RecallScope,
     ) -> Result<Vec<ScoredEntity>, MemoryError> {
-        let tokens = Self::tokenize(query);
+        let tokens = tokenize(query);
         let entities = self.entities.read();
         let relations = self.relations.read();
         let mut scored: Vec<ScoredEntity> = entities
             .values()
             .map(|s| {
-                let score = Self::score_entity(&tokens, s, scope);
-                let matched = Self::relations_for(&s.entity.id, &relations);
+                let score = score_entity_impl(&tokens, s, scope);
+                let matched = relations_for_impl(&s.entity.id, &relations);
                 ScoredEntity {
                     entity: s.entity.clone(),
                     score,
@@ -395,8 +445,6 @@ impl MemoryEngine for InMemoryMemoryEngine {
             dags.insert(
                 dag_id.clone(),
                 StoredDag {
-                    dag_id: dag_id.clone(),
-                    root_task_id: root_task_id.clone(),
                     nodes,
                     step_texts,
                 },
@@ -533,6 +581,85 @@ impl MemoryEngine for InMemoryMemoryEngine {
         dot.push_str("}\n");
         Ok(dot)
     }
+
+    // ── 记忆蒸馏 ─────────────────────────────────────────────
+    // 从 forked agent 对话历史中提取关键记忆
+    async fn distill(
+        &self,
+        messages: &[alfred_proto::Message],
+        scope: &RecallScope,
+    ) -> Result<Vec<MemoryId>, MemoryError> {
+        let mut extracted_ids = Vec::new();
+        let session_id = alfred_proto::SessionId::new();
+
+        for msg in messages {
+            // 从 assistant 消息中提取关键决策和错误教训
+            if matches!(msg.role, alfred_proto::Role::Assistant) {
+                for block in &msg.content {
+                    if let alfred_proto::ContentBlock::Text(text) = block {
+                        // 启发式提取：
+                        // 1. 包含 "决定"/"decision"/"choose" → Decision
+                        // 2. 包含 "错误"/"error"/"fail"/"pitfall" → Pitfall
+                        // 3. 包含 "模式"/"pattern"/"approach" → Pattern
+                        let kind = if text.to_lowercase().contains("error")
+                            || text.to_lowercase().contains("fail")
+                            || text.to_lowercase().contains("错误")
+                            || text.to_lowercase().contains("失败")
+                        {
+                            MemoryKind::Pitfall
+                        } else if text.to_lowercase().contains("decision")
+                            || text.to_lowercase().contains("decide")
+                            || text.to_lowercase().contains("决定")
+                            || text.to_lowercase().contains("选择")
+                        {
+                            MemoryKind::Decision
+                        } else if text.to_lowercase().contains("pattern")
+                            || text.to_lowercase().contains("approach")
+                            || text.to_lowercase().contains("模式")
+                        {
+                            MemoryKind::Pattern
+                        } else {
+                            continue;
+                        };
+
+                        // 截取前 500 字符作为记忆内容（char-boundary 安全）
+                        let content = if text.chars().count() > 500 {
+                            text.chars().take(500).collect::<String>()
+                        } else {
+                            text.clone()
+                        };
+
+                        let id = MemoryId::new();
+                        let entry = MemoryEntry {
+                            id: id.clone(),
+                            kind,
+                            content,
+                            source_session: session_id.clone(),
+                            confidence: 0.7,
+                            created_at: chrono::Utc::now(),
+                            level: alfred_proto::MemoryLevel::Session,
+                        };
+                        self.store_auto(entry).await?;
+                        extracted_ids.push(id);
+                    }
+                }
+            }
+        }
+
+        // 同时 upsert 到 KG（作为 Decision/Pitfall 实体）
+        for id in &extracted_ids {
+            let entity = MemoryEntity {
+                id: id.as_str().to_string(),
+                kind: EntityKind::Decision,
+                content: format!("distilled-{}", id.as_str()),
+                metadata: serde_json::json!({}),
+            };
+            self.kg_upsert(entity, vec![]).await?;
+        }
+
+        let _ = scope;
+        Ok(extracted_ids)
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -541,7 +668,7 @@ impl MemoryEngine for InMemoryMemoryEngine {
 
 /// 简单 Markdown 段落解析：每个 `#`/`##`/`###` 标题切一段。
 /// 无标题的内容归入 "Overview"。
-fn parse_markdown_sections(body: &str, source: &str) -> Vec<DocSection> {
+pub(crate) fn parse_markdown_sections(body: &str, source: &str) -> Vec<DocSection> {
     let mut sections = Vec::new();
     let mut current_heading: Option<String> = None;
     let mut current_body = String::new();
@@ -583,7 +710,7 @@ fn parse_markdown_sections(body: &str, source: &str) -> Vec<DocSection> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alfred_proto::{EntityKind, MemoryKind, PlanStep, RelationKind, SessionId};
+    use alfred_proto::{EntityKind, MemoryKind, PlanStep, RelationKind, SessionId, Role, ContentBlock, Message};
     use chrono::Utc;
 
     fn scope(min_score: f32, max_results: usize) -> RecallScope {
@@ -591,6 +718,7 @@ mod tests {
             min_score,
             decay_factor: 0.9,
             max_results,
+            max_level: None,
         }
     }
 
@@ -602,6 +730,7 @@ mod tests {
             source_session: SessionId::new(),
             confidence: 0.8,
             created_at: Utc::now(),
+            level: alfred_proto::MemoryLevel::Session,
         }
     }
 
@@ -883,5 +1012,349 @@ mod tests {
         assert!(pm.sections[1].content.contains("rule 1"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+
+    #[tokio::test]
+    async fn distill_extracts_pitfall_from_error_message() {
+        let eng = InMemoryMemoryEngine::new();
+        let messages = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text("run test".to_string())],
+                interrupted: false,
+                metadata: None,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text(
+                    "error: test failed because of missing import".to_string()
+                )],
+                interrupted: false,
+                metadata: None,
+            },
+        ];
+        let scope = scope(0.0, 10);
+        let ids = eng.distill(&messages, &scope).await.unwrap();
+        assert_eq!(ids.len(), 1);
+        // 验证存入了 auto_mem
+        let recalled = eng.recall_auto("error", &scope).await.unwrap();
+        assert!(!recalled.is_empty());
+    }
+
+    #[tokio::test]
+    async fn distill_extracts_decision_from_decision_message() {
+        let eng = InMemoryMemoryEngine::new();
+        let messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text(
+                    "We decided to use tokio for async runtime".to_string()
+                )],
+                interrupted: false,
+                metadata: None,
+            },
+        ];
+        let scope = scope(0.0, 10);
+        let ids = eng.distill(&messages, &scope).await.unwrap();
+        assert_eq!(ids.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn distill_extracts_pattern_from_pattern_message() {
+        let eng = InMemoryMemoryEngine::new();
+        let messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text(
+                    "The pattern we use is dependency injection".to_string()
+                )],
+                interrupted: false,
+                metadata: None,
+            },
+        ];
+        let scope = scope(0.0, 10);
+        let ids = eng.distill(&messages, &scope).await.unwrap();
+        assert_eq!(ids.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn distill_ignores_non_matching_messages() {
+        let eng = InMemoryMemoryEngine::new();
+        let messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text(
+                    "Hello world, this is a normal message".to_string()
+                )],
+                interrupted: false,
+                metadata: None,
+            },
+        ];
+        let scope = scope(0.0, 10);
+        let ids = eng.distill(&messages, &scope).await.unwrap();
+        assert_eq!(ids.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn distill_empty_messages() {
+        let eng = InMemoryMemoryEngine::new();
+        let scope = scope(0.0, 10);
+        let ids = eng.distill(&[], &scope).await.unwrap();
+        assert_eq!(ids.len(), 0);
+    }
+
+    // ── SqliteMemoryEngine 测试 ──────────────────────────────
+
+    #[tokio::test]
+    async fn sqlite_store_and_recall_auto() {
+        let eng = SqliteMemoryEngine::in_memory().unwrap();
+        let entry = MemoryEntry {
+            id: MemoryId::new(),
+            kind: MemoryKind::Decision,
+            content: "use SQLite for persistence".to_string(),
+            source_session: SessionId::new(),
+            confidence: 0.9,
+            created_at: chrono::Utc::now(),
+            level: alfred_proto::MemoryLevel::Session,
+        };
+        eng.store_auto(entry).await.unwrap();
+
+        let scope = scope(0.0, 10);
+        let results = eng.recall_auto("SQLite persistence", &scope).await.unwrap();
+        assert!(!results.is_empty());
+        assert!(results[0].content.contains("SQLite"));
+    }
+
+    #[tokio::test]
+    async fn sqlite_kg_upsert_and_recall() {
+        let eng = SqliteMemoryEngine::in_memory().unwrap();
+        let entity = MemoryEntity {
+            id: "test-entity-1".to_string(),
+            kind: EntityKind::Decision,
+            content: "adopted tree-sitter for parsing".to_string(),
+            metadata: serde_json::json!({}),
+        };
+        eng.kg_upsert(entity, vec![]).await.unwrap();
+
+        let scope = scope(0.0, 10);
+        let results = eng.kg_scoped_recall("tree-sitter parsing", &scope).await.unwrap();
+        assert!(!results.is_empty());
+        assert!(results[0].entity.content.contains("tree-sitter"));
+    }
+
+    #[tokio::test]
+    async fn sqlite_task_dag_commit_and_frontier() {
+        let eng = SqliteMemoryEngine::in_memory().unwrap();
+        let plan = ProposedPlan {
+            title: "test plan".to_string(),
+            steps: vec![
+                alfred_proto::PlanStep { text: "step 1".to_string(), deps: vec![] },
+                alfred_proto::PlanStep { text: "step 2".to_string(), deps: vec![0] },
+            ],
+            truncated: false,
+        };
+        let committed = eng.task_commit_dag(&plan).await.unwrap();
+        assert_eq!(committed.steps_committed, 2);
+
+        let frontier = eng.task_frontier(&committed.dag_id).await.unwrap();
+        assert_eq!(frontier.len(), 1); // 只有 step 0 是 Ready
+        assert!(frontier[0].deps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sqlite_task_update() {
+        let eng = SqliteMemoryEngine::in_memory().unwrap();
+        let plan = ProposedPlan {
+            title: "test".to_string(),
+            steps: vec![alfred_proto::PlanStep { text: "only step".to_string(), deps: vec![] }],
+            truncated: false,
+        };
+        let committed = eng.task_commit_dag(&plan).await.unwrap();
+        let frontier = eng.task_frontier(&committed.dag_id).await.unwrap();
+        let task_id = &frontier[0].id;
+
+        eng.task_update(task_id, TaskStatus::Done).await.unwrap();
+
+        let frontier_after = eng.task_frontier(&committed.dag_id).await.unwrap();
+        assert!(frontier_after.is_empty()); // Done 的不在 frontier
+    }
+
+    #[tokio::test]
+    async fn sqlite_export_dag() {
+        let eng = SqliteMemoryEngine::in_memory().unwrap();
+        let plan = ProposedPlan {
+            title: "export test".to_string(),
+            steps: vec![
+                alfred_proto::PlanStep { text: "first".to_string(), deps: vec![] },
+                alfred_proto::PlanStep { text: "second".to_string(), deps: vec![0] },
+            ],
+            truncated: false,
+        };
+        let committed = eng.task_commit_dag(&plan).await.unwrap();
+        let dot = eng.export_dag(&committed.dag_id).await.unwrap();
+        assert!(dot.contains("digraph plan"));
+        assert!(dot.contains("first"));
+        assert!(dot.contains("second"));
+    }
+
+    // ── Hierarchical CLAUDE.md loading ──
+
+    #[tokio::test]
+    async fn hierarchical_load_project_memory_nested_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let subdir = root.join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        // Root CLAUDE.md
+        std::fs::write(root.join("CLAUDE.md"), "# Root\nRoot project rules").unwrap();
+        // Subdir CLAUDE.md (should override/append)
+        std::fs::write(subdir.join("CLAUDE.md"), "# Sub\nSubdir specific rules").unwrap();
+
+        let eng = InMemoryMemoryEngine::new();
+        let pm = eng.load_project_memory(&subdir).await.unwrap();
+
+        assert!(pm.sections.len() >= 2, "should load 2 CLAUDE.md files, got {}", pm.sections.len());
+        // Root should be loaded first (root→cwd order)
+        assert!(pm.sections[0].content.contains("Root project rules"));
+        assert!(pm.sections[1].content.contains("Subdir specific rules"));
+    }
+
+    #[tokio::test]
+    async fn hierarchical_load_project_memory_with_project_md() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let alfdir = root.join(".alfred").join("memory");
+        std::fs::create_dir_all(&alfdir).unwrap();
+
+        std::fs::write(root.join("CLAUDE.md"), "# Project\nMain rules").unwrap();
+        std::fs::write(alfdir.join("PROJECT.md"), "# Memory\nCustom memory notes").unwrap();
+
+        let eng = InMemoryMemoryEngine::new();
+        let pm = eng.load_project_memory(root).await.unwrap();
+        assert!(pm.sections.len() >= 2, "should load both CLAUDE.md and PROJECT.md");
+    }
+
+    #[tokio::test]
+    async fn hierarchical_load_project_memory_no_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let eng = InMemoryMemoryEngine::new();
+        let pm = eng.load_project_memory(tmp.path()).await.unwrap();
+        assert!(pm.sections.is_empty(), "should return empty when no files found");
+    }
+
+    // ── max_level filtering ──
+
+    #[tokio::test]
+    async fn recall_auto_filters_by_max_level() {
+        let eng = InMemoryMemoryEngine::new();
+
+        // Store entries at different levels
+        let session_entry = MemoryEntry {
+            id: MemoryId::new(),
+            kind: MemoryKind::Pattern,
+            content: "session pattern".to_string(),
+            source_session: SessionId::new(),
+            confidence: 0.9,
+            created_at: chrono::Utc::now(),
+            level: alfred_proto::MemoryLevel::Session,
+        };
+        let project_entry = MemoryEntry {
+            id: MemoryId::new(),
+            kind: MemoryKind::Pattern,
+            content: "project pattern".to_string(),
+            source_session: SessionId::new(),
+            confidence: 0.9,
+            created_at: chrono::Utc::now(),
+            level: alfred_proto::MemoryLevel::Project,
+        };
+        eng.store_auto(session_entry).await.unwrap();
+        eng.store_auto(project_entry).await.unwrap();
+
+        // max_level = Session → only session entries
+        let scope_session = RecallScope {
+            min_score: 0.0,
+            decay_factor: 1.0,
+            max_results: 100,
+            max_level: Some(alfred_proto::MemoryLevel::Session),
+        };
+        let results = eng.recall_auto("pattern", &scope_session).await.unwrap();
+        assert_eq!(results.len(), 1, "max_level=Session should return only session-level entries");
+        assert!(results[0].content.contains("session pattern"));
+
+        // max_level = Project → session + project entries
+        let scope_project = RecallScope {
+            min_score: 0.0,
+            decay_factor: 1.0,
+            max_results: 100,
+            max_level: Some(alfred_proto::MemoryLevel::Project),
+        };
+        let results = eng.recall_auto("pattern", &scope_project).await.unwrap();
+        assert_eq!(results.len(), 2, "max_level=Project should return session + project entries");
+
+        // max_level = None → all entries
+        let scope_all = RecallScope {
+            min_score: 0.0,
+            decay_factor: 1.0,
+            max_results: 100,
+            max_level: None,
+        };
+        let results = eng.recall_auto("pattern", &scope_all).await.unwrap();
+        assert_eq!(results.len(), 2, "max_level=None should return all entries");
+    }
+
+    // ── MemoryConsolidator ──
+
+    #[tokio::test]
+    async fn consolidator_skips_when_insufficient_entries() {
+        let eng: std::sync::Arc<dyn alfred_core::MemoryEngine> = std::sync::Arc::new(InMemoryMemoryEngine::new());
+        let config = ConsolidatorConfig {
+            interval_hours: 1,
+            min_sessions: 10,
+        };
+
+        // Only 1 entry — below min_sessions
+        eng.store_auto(make_entry("decision to use rust", MemoryKind::Decision)).await.unwrap();
+
+        let result = consolidate(&eng, &config).await.unwrap();
+        assert_eq!(result, 0, "should skip consolidation with insufficient entries");
+    }
+
+    #[tokio::test]
+    async fn consolidator_promotes_high_frequency_patterns() {
+        let eng: std::sync::Arc<dyn alfred_core::MemoryEngine> = std::sync::Arc::new(InMemoryMemoryEngine::new());
+        let config = ConsolidatorConfig {
+            interval_hours: 1,
+            min_sessions: 3,
+        };
+
+        // Store 3 similar entries (same prefix) → should trigger promotion
+        for _ in 0..3 {
+            eng.store_auto(MemoryEntry {
+                id: MemoryId::new(),
+                kind: MemoryKind::Pattern,
+                content: "pattern: use tokio for async runtime in all cases".to_string(),
+                source_session: SessionId::new(),
+                confidence: 0.5,
+                created_at: chrono::Utc::now(),
+                level: alfred_proto::MemoryLevel::Session,
+            }).await.unwrap();
+        }
+
+        let result = consolidate(&eng, &config).await.unwrap();
+        assert!(result >= 1, "should promote at least 1 high-frequency pattern, got {}", result);
+
+        // Verify a Project-level entry was created (check across all entries)
+        let scope_all = RecallScope {
+            min_score: 0.0,
+            decay_factor: 1.0,
+            max_results: 100,
+            max_level: None,
+        };
+        let recalled = eng.recall_auto("tokio", &scope_all).await.unwrap();
+        let has_project = recalled.iter().any(|e| e.level == alfred_proto::MemoryLevel::Project);
+        assert!(has_project, "should have at least one Project-level entry after promotion");
     }
 }

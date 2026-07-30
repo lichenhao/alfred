@@ -1,7 +1,7 @@
 //! 危险命令模式集。
 //!
 //! 对应 §13.3：dangerousPatterns + unescape + compoundStructure 检测。
-//! 不依赖 tree-sitter（B2 范围内做正则/子串级 AST 近似，tree-sitter 集成在 Wave 4 D2）。
+//! 不依赖 tree-sitter（正则/子串级 AST 近似，tree-sitter 集成见 issues/P-04）。
 
 use serde::{Deserialize, Serialize};
 

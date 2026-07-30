@@ -1,5 +1,6 @@
 //! AnthropicProvider — Anthropic Messages API + SSE streaming
 
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use alfred_core::provider::{Provider, ProviderCtx, ProviderStream};
 use alfred_proto::{
     Credential, ModelCaps, ModelDesc, ModelTier, Pricing, ProviderCaps, ProviderError,
     ProviderRequest, StreamChunk, StopReason, ThinkingFormat, ThinkingLevel,
-    ThinkingLevelMap, ThinkingSpec, ToolChoice,
+    ThinkingLevelMap, ThinkingSpec,
 };
 
 /// Anthropic LLM Provider
@@ -21,6 +22,19 @@ pub struct AnthropicProvider {
     client: reqwest::Client,
     base_url: String,
     api_version: String,
+    /// 认证模式：API key 或 OAuth Bearer token
+    auth_mode: AuthMode,
+    /// 可选 profile ID（用于 Metask OAuth 网关）
+    profile_id: Option<String>,
+}
+
+/// 认证模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    /// Anthropic 原生：x-api-key header
+    ApiKey,
+    /// OAuth / 兼容端点：Authorization: Bearer header
+    BearerToken,
 }
 
 impl AnthropicProvider {
@@ -29,10 +43,19 @@ impl AnthropicProvider {
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(300))
                 .build()
-                .expect("reqwest client"),
+                .unwrap_or_else(|_| reqwest::Client::new()),
             base_url: "https://api.anthropic.com".to_string(),
             api_version: "2023-06-01".to_string(),
+            auth_mode: AuthMode::ApiKey,
+            profile_id: None,
         }
+    }
+
+    /// 从环境变量 ANTHROPIC_API_KEY 构造（生产用）
+    pub fn from_env() -> Option<Self> {
+        std::env::var("ANTHROPIC_API_KEY")
+            .ok()
+            .map(|_| Self::new())
     }
 
     pub fn with_base_url(base_url: &str) -> Self {
@@ -40,10 +63,32 @@ impl AnthropicProvider {
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(300))
                 .build()
-                .expect("reqwest client"),
+                .unwrap_or_else(|_| reqwest::Client::new()),
             base_url: base_url.to_string(),
             api_version: "2023-06-01".to_string(),
+            auth_mode: AuthMode::ApiKey,
+            profile_id: None,
         }
+    }
+
+    /// 用 Bearer token 认证模式构造（用于 OAuth / 兼容端点如 Metask）
+    pub fn with_bearer_auth(base_url: &str) -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(300))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            base_url: base_url.to_string(),
+            api_version: "2023-06-01".to_string(),
+            auth_mode: AuthMode::BearerToken,
+            profile_id: None,
+        }
+    }
+
+    /// 设置 profile ID（用于 Metask OAuth 网关的 X-Metacode-Profile-Id header）
+    pub fn with_profile_id(mut self, profile_id: &str) -> Self {
+        self.profile_id = Some(profile_id.to_string());
+        self
     }
 
     fn extract_api_key(&self, req: &ProviderRequest) -> Result<String, ProviderError> {
@@ -58,6 +103,7 @@ impl AnthropicProvider {
         let mut body = serde_json::json!({
             "model": req.model,
             "max_tokens": req.max_tokens,
+            "stream": true,
             "messages": req.messages.iter().map(|m| {
                 serde_json::json!({
                     "role": m.role,
@@ -78,7 +124,7 @@ impl AnthropicProvider {
         });
 
         if !req.system_prompt.is_empty() {
-            body["system"] = serde_json::Value::String(req.system_prompt.clone());
+            body["system"] = serde_json::json!([{"type": "text", "text": req.system_prompt.clone()}]);
         }
 
         if let Some(temp) = req.temperature {
@@ -249,17 +295,39 @@ impl Provider for AnthropicProvider {
         let body = self.build_request_body(req);
         let url = format!("{}/v1/messages", self.base_url);
 
-        let response = self
+        let request_builder = self
             .client
             .post(&url)
-            .header("x-api-key", &api_key)
             .header("anthropic-version", &self.api_version)
             .header("content-type", "application/json")
-            .header("accept", "text/event-stream")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ProviderError::NetworkFailure(e.to_string()))?;
+            .header("accept", "text/event-stream");
+
+        // 添加 profile ID header（用于 Metask OAuth 网关）
+        let request_builder = if let Some(ref pid) = self.profile_id {
+            request_builder.header("X-Metacode-Profile-Id", pid)
+        } else {
+            request_builder
+        };
+
+        // 根据认证模式选择 header
+        let response = match self.auth_mode {
+            AuthMode::ApiKey => {
+                request_builder
+                    .header("x-api-key", &api_key)
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| ProviderError::NetworkFailure(e.to_string()))?
+            }
+            AuthMode::BearerToken => {
+                request_builder
+                    .header("Authorization", format!("Bearer {}", api_key))
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| ProviderError::NetworkFailure(e.to_string()))?
+            }
+        };
 
         let status = response.status().as_u16();
         if status != 200 {
@@ -301,6 +369,8 @@ struct SseStream {
     buffer: String,
     cancel: tokio_util::sync::CancellationToken,
     usage_sink: Arc<dyn alfred_core::UsageSink>,
+    // 解析出的 chunks 队列（避免丢弃）
+    pending_chunks: VecDeque<StreamChunk>,
     // tool_use 累积
     current_tool_id: Option<String>,
     current_tool_name: Option<String>,
@@ -318,6 +388,7 @@ impl SseStream {
             buffer: String::new(),
             cancel,
             usage_sink,
+            pending_chunks: VecDeque::new(),
             current_tool_id: None,
             current_tool_name: None,
             current_tool_json: String::new(),
@@ -513,12 +584,18 @@ impl Stream for SseStream {
             ))));
         }
 
-        // 先尝试从 buffer 解析
+        // 先从 pending_chunks 取
+        if let Some(chunk) = self.pending_chunks.pop_front() {
+            return std::task::Poll::Ready(Some(Ok(chunk)));
+        }
+
+        // 尝试从 buffer 解析新 chunks
         let chunks = self.parse_events();
-        if let Some(first) = chunks.into_iter().next() {
-            // 剩余的 chunks 放回 buffer？不——parse_events 已消费了 buffer
-            // 简化：只返回第一个，其余丢弃（TODO: 用 VecDeque 缓存）
-            return std::task::Poll::Ready(Some(Ok(first)));
+        for chunk in chunks {
+            self.pending_chunks.push_back(chunk);
+        }
+        if let Some(chunk) = self.pending_chunks.pop_front() {
+            return std::task::Poll::Ready(Some(Ok(chunk)));
         }
 
         // 从底层 stream 读取更多数据
@@ -528,8 +605,11 @@ impl Stream for SseStream {
 
                 // 尝试解析新数据
                 let chunks = self.parse_events();
-                if let Some(first) = chunks.into_iter().next() {
-                    return std::task::Poll::Ready(Some(Ok(first)));
+                for chunk in chunks {
+                    self.pending_chunks.push_back(chunk);
+                }
+                if let Some(chunk) = self.pending_chunks.pop_front() {
+                    return std::task::Poll::Ready(Some(Ok(chunk)));
                 }
 
                 // 数据不完整，继续等待
@@ -545,8 +625,11 @@ impl Stream for SseStream {
                 // stream 结束，尝试解析剩余 buffer
                 if !self.buffer.is_empty() {
                     let chunks = self.parse_events();
-                    if let Some(first) = chunks.into_iter().next() {
-                        return std::task::Poll::Ready(Some(Ok(first)));
+                    for chunk in chunks {
+                        self.pending_chunks.push_back(chunk);
+                    }
+                    if let Some(chunk) = self.pending_chunks.pop_front() {
+                        return std::task::Poll::Ready(Some(Ok(chunk)));
                     }
                 }
                 std::task::Poll::Ready(None)

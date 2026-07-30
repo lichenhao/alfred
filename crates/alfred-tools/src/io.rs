@@ -2,8 +2,7 @@
 //!
 //! 所有 IO 工具通过 `Capabilities.fs` 访问文件系统，通过 `Capabilities.sandbox` 验证路径。
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 
 use async_trait::async_trait;
 use serde_json::json;
@@ -11,8 +10,7 @@ use serde_json::json;
 use alfred_core::tool::Tool;
 use alfred_core::sandbox::AccessMode;
 use alfred_proto::{
-    CacheScope, ContentBlock, PerceptionCategory, PermissionDecision, PermissionRequest,
-    PermissionScope, ToolDefinition, ToolError, ToolInput, ToolResult,
+    CacheScope, ContentBlock, PerceptionCategory, PermissionDecision, ToolDefinition, ToolError, ToolInput, ToolResult,
 };
 
 /// 读取文件内容（受 sandbox 路径验证）
@@ -96,7 +94,7 @@ impl Tool for ReadTool {
         input: &ToolInput,
         _caps: &alfred_core::Capabilities,
     ) -> PermissionDecision {
-        let path = input.input.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
+        let _path = input.input.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
         PermissionDecision::Allow // read 默认允许（sandbox 会做二次验证）
     }
 
@@ -174,7 +172,7 @@ impl Tool for WriteTool {
         input: &ToolInput,
         _caps: &alfred_core::Capabilities,
     ) -> PermissionDecision {
-        let path = input.input.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
+        let _path = input.input.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
         // 写操作需要 ask
         PermissionDecision::Ask
     }

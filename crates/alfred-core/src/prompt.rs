@@ -2,6 +2,8 @@
 //!
 //! system prompt 的唯一权威来源是 PromptRegistry。
 
+pub mod sections;
+
 use std::collections::{HashMap, HashSet};
 
 use parking_lot::RwLock;
@@ -38,6 +40,11 @@ impl PromptRegistry {
         self.sections.write().push(section);
     }
 
+    /// 获取所有已注册 section 的名称（用于测试/诊断）
+    pub fn section_names(&self) -> Vec<String> {
+        self.sections.read().iter().map(|s| s.name().to_string()).collect()
+    }
+
     /// 渲染完整 system prompt
     pub fn render(&self, ctx: &PromptCtx, config: &PromptConfig) -> String {
         let mut parts = Vec::new();
@@ -51,8 +58,11 @@ impl PromptRegistry {
                 continue;
             }
 
-            // 检查 override
+            // 检查 override（空字符串 override 跳过——避免空 boundary）
             if let Some(override_content) = config.section_overrides.get(name) {
+                if override_content.is_empty() {
+                    continue;
+                }
                 parts.push(format!(
                     "---boundary:{name}:{cache_scope}---\n{override_content}",
                     cache_scope = match section.cache_scope() {
@@ -75,6 +85,12 @@ impl PromptRegistry {
 
             // 渲染
             let rendered = section.render(ctx);
+
+            // 跳过空内容的 dynamic section（如 memory_context 无记忆时）
+            if section.is_dynamic() && rendered.is_empty() {
+                continue;
+            }
+
             let boundary = format!(
                 "---boundary:{name}:{cache_scope}---\n{rendered}",
                 cache_scope = match section.cache_scope() {

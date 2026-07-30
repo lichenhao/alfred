@@ -1,4 +1,7 @@
-//! Compactor trait + compact 策略
+//! Compactor trait + compact strategy
+//!
+//! alfred-core 仅定义 Compactor trait + CompactError。
+//! 具体实现（SimpleCompactor 等）在 alfred-memory crate。
 
 use async_trait::async_trait;
 
@@ -7,24 +10,24 @@ use alfred_proto::{TokenBudget, Usage};
 use crate::capability::Capabilities;
 use crate::session::Conversation;
 
-/// Compactor trait — 上下文压缩策略
+/// Compactor trait
 #[async_trait]
 pub trait Compactor: Send + Sync {
-    /// 判断是否需要 compact
     async fn should_compact(&self, conv: &Conversation, budget: &TokenBudget) -> bool;
 
-    /// 执行 compact（投影式：boundary 前进，不删原消息）
     async fn compact(
         &self,
         conv: &mut Conversation,
         caps: &Capabilities,
     ) -> Result<Usage, CompactError>;
 
-    /// 是否保留 task anchors
     fn preserves_task_anchors(&self) -> bool;
+
+    /// 重置 compact 级别到初始状态（每次 run 开始时调用）
+    /// 默认空实现——仅多级 compactor 需要覆盖
+    fn reset_compact_level(&self) {}
 }
 
-/// Compact 错误
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum CompactError {
     #[error("compact failed: {0}")]

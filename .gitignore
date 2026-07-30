@@ -1,2 +1,9 @@
 /target
 /**/target
+
+# 本地测试配置（含 LLM 端点+token，不提交）
+tests/local-test-config.toml
+**/local-test-config.toml
+
+# alfred 本地配置（~/.alfred/ 的镜像，含 LLM token 环境变量名等）
+.alfred/

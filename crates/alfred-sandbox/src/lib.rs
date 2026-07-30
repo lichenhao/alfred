@@ -1,6 +1,6 @@
 //! alfred-sandbox — 默认 SandboxEngine 实现
 //!
-//! Wave 2 B2 交付物。实现 `alfred_core::SandboxEngine` trait，提供：
+//! 实现 `alfred_core::SandboxEngine` trait，提供：
 //! - 路径验证：防 `..` 穿越，限制在工作目录内（realpath 归一化 + glob 白名单）
 //! - 命令验证：dangerousPatterns 模式匹配（`rm -rf` / `sudo` / `chmod 777` 等），
 //!   含 unescape 转义绕过防护（§13.3 B1 修复）
@@ -52,6 +52,22 @@ pub struct SandboxConfig {
     pub network_enabled: bool,
     /// 平台 profile 覆盖（None = 自动检测）。
     pub platform_profile_override: Option<SandboxProfile>,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            workdir: PathBuf::from("."),
+            allowed_read_globs: vec![],
+            allowed_write_globs: vec![],
+            denied_paths: vec![],
+            dangerous_patterns: DangerousPatternSet::new(),
+            allowed_domains: vec![],
+            denied_domains: vec![],
+            network_enabled: false,
+            platform_profile_override: None,
+        }
+    }
 }
 
 impl DefaultSandboxEngine {

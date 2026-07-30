@@ -2,14 +2,13 @@
 //!
 //! 模型能力选择与路由：按任务类型/复杂度路由 + thinking level 解析。
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
 
 use alfred_proto::{
-    Complexity, ComplexityAssessor, ComplexityRule, ComplexityRouting, ModelCaps, ModelDesc,
-    ModelTier, Pricing, RouterConfig, SubagentModelPolicy, TaskCategory, ThinkingFormat,
+    Complexity, ComplexityAssessor, ModelDesc,
+    ModelTier, RouterConfig, TaskCategory, ThinkingFormat,
     ThinkingLevel, ThinkingLevelMap, ThinkingParams, ThinkingSpec,
 };
 
@@ -61,8 +60,18 @@ impl ModelCatalog {
     }
 
     /// 从 provider /v1/models 端点动态探测并更新
-    pub async fn refresh_from_provider(&self, _provider: &dyn Provider) -> Result<(), String> {
-        // TODO: Wave 3 实现（调用 provider.models() 并合并）
+    pub async fn refresh_from_provider(&self, provider: &dyn Provider) -> Result<(), String> {
+        let provider_models = provider.models();
+        let mut catalog = self.models.write();
+        for pm in provider_models {
+            // 合并：如果 catalog 中已有同 id，更新；否则插入
+            if let Some(existing) = catalog.iter_mut().find(|m| m.id == pm.id) {
+                *existing = pm.clone();
+            } else {
+                catalog.push(pm.clone());
+            }
+        }
+        tracing::info!("refreshed catalog from provider: {} models", provider_models.len());
         Ok(())
     }
 }
@@ -186,8 +195,23 @@ impl ModelRouter {
                 }
             }
             ComplexityAssessor::LlmPrejudge { .. } => {
-                // TODO: Wave 3 实现（额外 1 次 cheap LLM call）
-                Complexity::Moderate
+                // LLM 预判需要 async 重构（assess_complexity 当前为同步方法）。
+                // 按 CLAUDE.md §1.2，不应用硬编码值冒充动态计算结果。
+                // 使用 Heuristic 作为降级，并记录 warn 让降级可观测。
+                tracing::warn!(
+                    "LlmPrejudge assessor configured but not yet implemented; \
+                     falling back to Heuristic complexity assessment"
+                );
+                // 降级到 Heuristic 评估（复用上面的逻辑），而非返回固定值
+                let desc = &opts.task_description;
+                if desc.len() > 500 || desc.contains("architecture") || desc.contains("refactor")
+                {
+                    Complexity::Complex
+                } else if desc.len() > 100 || desc.contains("implement") {
+                    Complexity::Moderate
+                } else {
+                    Complexity::Simple
+                }
             }
         }
     }

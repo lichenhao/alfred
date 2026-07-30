@@ -3,7 +3,7 @@
 use clap::{Parser, Subcommand};
 
 /// alfred — 高性能 Rust Agent SDK CLI
-#[derive(Debug, Parser)]
+#[derive(Debug, Parser, Clone)]
 #[command(name = "alfred", version, about = "High-performance Rust Agent SDK")]
 pub struct CliArgs {
     /// 子命令
@@ -44,7 +44,7 @@ pub struct CliArgs {
 }
 
 /// 子命令
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Subcommand, Clone)]
 pub enum Command {
     /// 启动 HTTP server
     Serve {
@@ -85,7 +85,7 @@ pub enum Command {
 }
 
 /// 插件管理子命令
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Subcommand, Clone)]
 pub enum ExtensionsAction {
     /// 列出已加载插件
     List,
